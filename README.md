@@ -15,36 +15,28 @@ Works identically across **Wayland, X11, login screens, and TTYs** using the Lin
 
 ## Quick Start (on your Linux Dell Inspiron 15)
 
-### Option A: Install via Homebrew (Linuxbrew)
+### Option A: Install via Homebrew (Linuxbrew) + One-Command Setup
 
 ```bash
 brew install tohnk/tap/keyboard-switcher
+sudo "$(which keyboard-switcher)" setup
 ```
 
-Then inspect your devices and generate your config:
+`setup` probes your system and **only modifies system files when a pre-verified setup profile matches** (currently `fedora-atomic-systemd`: Fedora Kinoite / Silverblue / ostree Fedora with `systemd`). On unknown/unverified distros it refuses to mutate system files and prints your probe summary instead. You can preview everything first with `sudo "$(which keyboard-switcher)" setup --dry-run`.
+
+On verified Fedora Atomic / Kinoite systems, `setup` automatically:
+1. Installs the binary to `/usr/local/bin/keyboard-switcher` (writable `/var/usrlocal/bin`) and runs `restorecon` (`bin_t`).
+2. Inspects the binary's ELF `PT_INTERP` header; if SELinux is enforcing and a Linuxbrew dynamic loader symlink under `/home` (such as `/var/home/linuxbrew/.linuxbrew/lib/ld.so`) is labeled `user_home_t`, relabels it to `lib_t` and records the original SELinux context.
+3. Generates `/etc/keyboard-switcher/config.toml` (applying verified hardware quirks like the Lofree Flow84's spurious mouse capability, prompting for ambiguous composite USB receivers like Logitech Logi Bolt, and keeping existing configs intact on upgrade re-runs).
+4. Installs `/etc/systemd/system/keyboard-switcher.service`, enables/starts it, verifies it stays active, and writes a reversible state ledger to `/etc/keyboard-switcher/setup-state.toml`.
+
+To cleanly revert everything `setup` touched (stopping the service, re-enabling internal devices, restoring any original SELinux contexts, removing the unit and `/usr/local/bin/keyboard-switcher`):
 
 ```bash
-keyboard-switcher devices
-keyboard-switcher run --dry-run
-sudo "$(which keyboard-switcher)" init --output /etc/keyboard-switcher/config.toml
+sudo keyboard-switcher uninstall
 ```
 
-To run as a background service on boot, choose one of the two systemd setups below:
-
-- **Conventional `sudo systemd` (recommended on Fedora Kinoite / SELinux-enforcing distros):**
-  Copy the binary to `/usr/local/bin` (writable via `/var/usrlocal/bin` on Kinoite) so SELinux assigns it the proper `bin_t` label instead of `user_home_t`:
-  ```bash
-  sudo install -Dm755 "$(brew --prefix keyboard-switcher)/bin/keyboard-switcher" /usr/local/bin/keyboard-switcher
-  sudo restorecon -v /usr/local/bin/keyboard-switcher
-  sudo install -Dm644 "$(brew --prefix keyboard-switcher)/share/keyboard-switcher/keyboard-switcher.service" /etc/systemd/system/keyboard-switcher.service
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now keyboard-switcher.service
-  ```
-- **Homebrew `brew services` (generates a systemd system unit directly):**
-  ```bash
-  sudo "$(which brew)" services start keyboard-switcher
-  ```
-  *(Note: on stock Fedora Kinoite, SELinux may block systemd from executing a binary inside `/home/linuxbrew` unless its path is labeled `bin_t`. If `systemctl status homebrew.keyboard-switcher` fails with `203/EXEC`, use the `/usr/local/bin` setup above.)*
+*(Pass `--dry-run` to preview, `--keep-config` to preserve `/etc/keyboard-switcher/config.toml`, or `--purge-config` to remove a pre-existing config.)*
 
 ### Option B: Build from Source
 

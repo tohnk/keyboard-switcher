@@ -14,6 +14,13 @@ use keyboard_switcher::input::{
 use keyboard_switcher::policy::{
     DeviceRole, build_initial_config, evaluate_policy, render_config_toml,
 };
+use keyboard_switcher::quirks::{QuirkKind, detect_verified_quirks};
+use keyboard_switcher::setup::{
+    OsReleaseInfo, RelabelMethod, SelinuxMode, SelinuxRelabelRecord, SetupAction, SetupOptions,
+    SetupState, SystemProbe, UninstallAction, VerifiedProfile, build_setup_plan,
+    build_uninstall_plan, canonicalize_preserving_leaf, extract_selinux_type,
+    match_verified_profile, parse_elf64_interp,
+};
 
 struct FakeInputDeviceSpec<'a> {
     sysfs_name: &'a str,
@@ -961,4 +968,247 @@ bus = "i8042"
     assert!(!read_inhibited_flag(root, "input1"));
     assert!(!read_inhibited_flag(root, "input2"));
     assert!(read_inhibited_flag(root, "input3"));
+}
+
+fn build_synthetic_elf64(interp: Option<&str>) -> Vec<u8> {
+    let mut bytes = vec![0u8; 64 + 56];
+    bytes[0..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = 2; // ELFCLASS64
+    bytes[5] = 1; // ELFDATA2LSB
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    if let Some(interp_str) = interp {
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        let interp_offset = bytes.len() as u64;
+        let mut interp_bytes = interp_str.as_bytes().to_vec();
+        interp_bytes.push(0);
+        let interp_len = interp_bytes.len() as u64;
+        bytes.extend_from_slice(&interp_bytes);
+
+        // Program header 0 at offset 64: PT_INTERP = 3
+        bytes[64..68].copy_from_slice(&3u32.to_le_bytes());
+        bytes[72..80].copy_from_slice(&interp_offset.to_le_bytes());
+        bytes[96..104].copy_from_slice(&interp_len.to_le_bytes());
+    } else {
+        bytes[56..58].copy_from_slice(&0u16.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn elf64_interp_parser_reads_linuxbrew_and_handles_invalid_inputs() {
+    let linuxbrew_elf = build_synthetic_elf64(Some("/home/linuxbrew/.linuxbrew/lib/ld.so"));
+    assert_eq!(
+        parse_elf64_interp(&linuxbrew_elf).as_deref(),
+        Some("/home/linuxbrew/.linuxbrew/lib/ld.so")
+    );
+
+    let static_elf = build_synthetic_elf64(None);
+    assert_eq!(parse_elf64_interp(&static_elf), None);
+
+    assert_eq!(parse_elf64_interp(b"not an elf"), None);
+    assert_eq!(parse_elf64_interp(&[]), None);
+}
+
+#[test]
+fn os_release_and_verified_profile_gating_refuses_unknown_systems() {
+    let kinoite_raw = r#"
+NAME="Fedora Linux"
+ID=fedora
+VARIANT="Kinoite"
+VARIANT_ID=kinoite
+PRETTY_NAME="Fedora Linux 43 (Kinoite)"
+"#;
+    let kinoite_os = OsReleaseInfo::parse(kinoite_raw);
+    assert_eq!(kinoite_os.id, "fedora");
+    assert_eq!(kinoite_os.variant_id.as_deref(), Some("kinoite"));
+
+    let mut probe = SystemProbe {
+        os_release: kinoite_os,
+        is_ostree: true,
+        has_systemd: true,
+        selinux: SelinuxMode::Enforcing,
+        current_exe: PathBuf::from("/home/linuxbrew/.linuxbrew/bin/keyboard-switcher"),
+        elf_interp: Some("/home/linuxbrew/.linuxbrew/lib/ld.so".to_string()),
+        interp_canonical_leaf: Some(PathBuf::from("/var/home/linuxbrew/.linuxbrew/lib/ld.so")),
+        interp_selinux_context: Some("unconfined_u:object_r:user_home_t:s0".to_string()),
+        has_restorecon: true,
+        has_chcon: true,
+        has_semanage: false,
+        config_exists: false,
+        install_bin_exists: false,
+        service_exists: false,
+    };
+
+    assert_eq!(
+        match_verified_profile(&probe),
+        Some(VerifiedProfile::FedoraAtomicSystemd)
+    );
+    let plan = build_setup_plan(&probe, &SetupOptions::default()).unwrap();
+    assert_eq!(plan.profile, VerifiedProfile::FedoraAtomicSystemd);
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        SetupAction::RelabelInterpreter {
+            target_type,
+            method: RelabelMethod::Chcon,
+            ..
+        } if target_type == "lib_t"
+    )));
+    assert!(plan.actions.iter().any(|a| matches!(a, SetupAction::WriteConfig { overwrite: false, .. })));
+
+    // If semanage is present, prefer persistent semanage fcontext.
+    probe.has_semanage = true;
+    let plan_semanage = build_setup_plan(&probe, &SetupOptions::default()).unwrap();
+    assert!(plan_semanage.actions.iter().any(|a| matches!(
+        a,
+        SetupAction::RelabelInterpreter {
+            method: RelabelMethod::Semanage,
+            ..
+        }
+    )));
+
+    // If ld.so is already labeled lib_t and config already exists, skip relabel and keep existing config.
+    probe.interp_selinux_context = Some("unconfined_u:object_r:lib_t:s0".to_string());
+    probe.config_exists = true;
+    let plan_upgrade = build_setup_plan(&probe, &SetupOptions::default()).unwrap();
+    assert!(!plan_upgrade
+        .actions
+        .iter()
+        .any(|a| matches!(a, SetupAction::RelabelInterpreter { .. })));
+    assert!(plan_upgrade
+        .actions
+        .iter()
+        .any(|a| matches!(a, SetupAction::KeepExistingConfig { .. })));
+
+    // Unverified distros (Ubuntu, non-ostree Fedora, NixOS) must return Err without mutating.
+    let mut ubuntu_probe = probe.clone();
+    ubuntu_probe.os_release = OsReleaseInfo::parse("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04\"");
+    ubuntu_probe.is_ostree = false;
+    assert_eq!(match_verified_profile(&ubuntu_probe), None);
+    assert!(build_setup_plan(&ubuntu_probe, &SetupOptions::default()).is_err());
+
+    let mut non_ostree_fedora = probe.clone();
+    non_ostree_fedora.is_ostree = false;
+    assert_eq!(match_verified_profile(&non_ostree_fedora), None);
+}
+
+#[test]
+fn setup_state_ledger_roundtrip_and_reversible_uninstall_plan() {
+    let tmp = TempDir::new().unwrap();
+    let state_path = tmp.path().join("setup-state.toml");
+
+    let mut state = SetupState {
+        schema_version: 1,
+        profile: VerifiedProfile::FedoraAtomicSystemd,
+        installed_binary: PathBuf::from("/usr/local/bin/keyboard-switcher"),
+        binary_installed_by_setup: true,
+        service_path: PathBuf::from("/etc/systemd/system/keyboard-switcher.service"),
+        service_installed_by_setup: true,
+        config_path: PathBuf::from("/etc/keyboard-switcher/config.toml"),
+        config_created_by_setup: true,
+        selinux_relabels: Vec::new(),
+    };
+
+    // Recording the same path twice must preserve the original pre-setup context.
+    state.record_relabel(SelinuxRelabelRecord {
+        path: PathBuf::from("/var/home/linuxbrew/.linuxbrew/lib/ld.so"),
+        previous_context: "unconfined_u:object_r:user_home_t:s0".to_string(),
+        applied_type: "lib_t".to_string(),
+        method: RelabelMethod::Chcon,
+    });
+    state.record_relabel(SelinuxRelabelRecord {
+        path: PathBuf::from("/var/home/linuxbrew/.linuxbrew/lib/ld.so"),
+        previous_context: "unconfined_u:object_r:lib_t:s0".to_string(),
+        applied_type: "lib_t".to_string(),
+        method: RelabelMethod::Chcon,
+    });
+    assert_eq!(state.selinux_relabels.len(), 1);
+    assert_eq!(
+        extract_selinux_type(&state.selinux_relabels[0].previous_context),
+        Some("user_home_t")
+    );
+
+    state.save(&state_path).unwrap();
+    let reloaded = SetupState::load(&state_path).unwrap();
+    assert_eq!(reloaded, state);
+
+    let plan = build_uninstall_plan(&reloaded, &state_path, false, false);
+    assert!(plan.iter().any(|a| matches!(a, UninstallAction::RestoreSelinuxLabel(_))));
+    assert!(plan.iter().any(|a| matches!(a, UninstallAction::RemoveBinary { .. })));
+    assert!(plan.iter().any(|a| matches!(a, UninstallAction::RemoveConfig { .. })));
+
+    let plan_keep_cfg = build_uninstall_plan(&reloaded, &state_path, true, false);
+    assert!(plan_keep_cfg.iter().any(|a| matches!(a, UninstallAction::KeepConfig { .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn canonicalize_preserving_leaf_resolves_parent_symlink_only() {
+    let tmp = TempDir::new().unwrap();
+    let real_lib = tmp.path().join("var/home/linuxbrew/lib");
+    let fake_target = tmp.path().join("usr/lib64/ld-linux.so");
+    fs::create_dir_all(&real_lib).unwrap();
+    fs::create_dir_all(fake_target.parent().unwrap()).unwrap();
+    fs::write(&fake_target, b"loader").unwrap();
+
+    // Symlink /home -> /var/home AND leaf symlink ld.so -> fake_target.
+    std::os::unix::fs::symlink(tmp.path().join("var/home"), tmp.path().join("home")).unwrap();
+    std::os::unix::fs::symlink(&fake_target, real_lib.join("ld.so")).unwrap();
+
+    let via_home = tmp.path().join("home/linuxbrew/lib/ld.so");
+    let preserved = canonicalize_preserving_leaf(&via_home);
+    assert_eq!(preserved.file_name().and_then(|s| s.to_str()), Some("ld.so"));
+    assert_eq!(preserved, fs::canonicalize(&real_lib).unwrap().join("ld.so"));
+}
+
+#[test]
+fn lofree_flow84_quirk_auto_applied_and_appending_toml_tables_has_no_duplicate_keys() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+    let alpha = all_alpha_keys();
+
+    // Lofree Flow84 over Bluetooth advertises both keyboard + mouse on 05ac:024f.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input31",
+            name: "Flow84-L@Lofree",
+            phys: "3c:0a:f3:3e:0d:82",
+            bus_raw: bus::BLUETOOTH,
+            vendor: 0x05ac,
+            product: 0x024f,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[alpha.as_slice(), &[codes::BTN_LEFT, codes::KEY_POWER]].concat(),
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event31"),
+        },
+    );
+
+    let devices = scan_sysfs_input(root).unwrap();
+    let quirks = detect_verified_quirks(&devices);
+    assert_eq!(quirks.len(), 1);
+    assert_eq!(quirks[0].kind, QuirkKind::IgnoreAsMouse);
+    assert_eq!(quirks[0].matcher.vid_pid.as_deref(), Some("05ac:024f"));
+
+    let (cfg, notes) = build_initial_config(&devices, false);
+    assert_eq!(cfg.external.ignore_as_mouse.len(), 1);
+    let eval = evaluate_policy(&devices, &cfg);
+    // Lofree Flow84 alone -> keyboard + power button disabled, trackpad stays ENABLED!
+    assert!(eval.disable_internal_keyboard);
+    assert!(eval.disable_internal_power_button);
+    assert!(!eval.disable_internal_touchpad);
+
+    // Serialized TOML omits empty `ignore_as_keyboard = []`, so appending a table works cleanly!
+    let rendered = render_config_toml(&cfg, &notes).unwrap();
+    assert!(!rendered.contains("ignore_as_keyboard = []"));
+    let with_appended_bolt = format!(
+        "{rendered}\n[[external.ignore_as_keyboard]]\nvid_pid = \"046d:c548\"\n"
+    );
+    let reparsed = Config::parse_toml(&with_appended_bolt).unwrap();
+    assert_eq!(reparsed.external.ignore_as_keyboard.len(), 1);
+    assert_eq!(reparsed.external.ignore_as_mouse.len(), 1);
 }

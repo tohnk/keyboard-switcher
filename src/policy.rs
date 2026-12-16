@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::config::{Config, DeviceMatcher, matches_any};
 use crate::input::{BusType, CompositeUsbWarning, InputDevice, find_composite_usb_devices};
+use crate::quirks::{QuirkKind, detect_verified_quirks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceRole {
@@ -365,13 +366,22 @@ pub fn build_initial_config(devices: &[InputDevice], pin_external: bool) -> (Con
         );
     }
 
+    for quirk in detect_verified_quirks(devices) {
+        notes.push(format!("Applied verified hardware quirk: {}", quirk.description));
+        match quirk.kind {
+            QuirkKind::IgnoreAsMouse => cfg.external.ignore_as_mouse.push(quirk.matcher),
+            QuirkKind::IgnoreAsKeyboard => cfg.external.ignore_as_keyboard.push(quirk.matcher),
+        }
+    }
+
     if pin_external {
-        cfg.external.keyboard_allowlist = eval
+        let quirk_eval = evaluate_policy(devices, &cfg);
+        cfg.external.keyboard_allowlist = quirk_eval
             .external_keyboards
             .iter()
             .map(DeviceMatcher::from_external_device)
             .collect();
-        cfg.external.mouse_allowlist = eval
+        cfg.external.mouse_allowlist = quirk_eval
             .external_mice
             .iter()
             .map(DeviceMatcher::from_external_device)
@@ -399,6 +409,20 @@ pub fn build_initial_config(devices: &[InputDevice], pin_external: bool) -> (Con
     }
 
     for comp in &eval.composite_warnings {
+        // Skip warning if a verified quirk already resolved one half of this composite device.
+        let already_handled = cfg
+            .external
+            .ignore_as_mouse
+            .iter()
+            .chain(cfg.external.ignore_as_keyboard.iter())
+            .any(|m| {
+                m.vid_pid
+                    .as_deref()
+                    .is_some_and(|vp| vp.eq_ignore_ascii_case(&comp.vid_pid))
+            });
+        if already_handled {
+            continue;
+        }
         notes.push(format!(
             "Composite USB device {} ({}) exposes both keyboard {:?} and mouse {:?} interfaces. \
              If it is a mouse with macro keys, add it to external.ignore_as_keyboard; \

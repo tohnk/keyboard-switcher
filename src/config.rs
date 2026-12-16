@@ -59,9 +59,11 @@ fn default_true() -> bool {
 pub struct InternalConfig {
     /// Explicit matchers for built-in laptop keyboard(s).
     /// When empty, built-in keyboards are auto-detected on internal buses.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keyboards: Vec<DeviceMatcher>,
     /// Explicit matchers for built-in laptop trackpad/touchpad(s).
     /// When empty, built-in touchpads (and sibling I2C/PS2 pointer nodes) are auto-detected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub touchpads: Vec<DeviceMatcher>,
     /// Disable internal power button device(s) (e.g. ACPI "Power Button",
     /// "Intel HID 5 button array") whenever the internal keyboard is disabled.
@@ -69,9 +71,11 @@ pub struct InternalConfig {
     pub disable_power_button: bool,
     /// Explicit matchers for built-in power button device(s).
     /// When empty and `disable_power_button = true`, internal `KEY_POWER` devices are auto-detected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub power_buttons: Vec<DeviceMatcher>,
     /// Optional extra internal devices disabled whenever the internal keyboard is disabled
     /// (for example `Dell WMI hotkeys`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_keyboard_devices: Vec<DeviceMatcher>,
 }
 
@@ -91,14 +95,19 @@ impl Default for InternalConfig {
 #[serde(default)]
 pub struct ExternalConfig {
     /// When non-empty, only external devices matching this list count as external keyboards.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keyboard_allowlist: Vec<DeviceMatcher>,
     /// When non-empty, only external devices matching this list count as external mice/pointers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mouse_allowlist: Vec<DeviceMatcher>,
     /// Devices completely ignored for external keyboard/mouse detection (e.g. YubiKeys).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignore_devices: Vec<DeviceMatcher>,
     /// Devices ignored as external keyboards only (e.g. a gaming mouse's macro keyboard node).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignore_as_keyboard: Vec<DeviceMatcher>,
     /// Devices ignored as external mice only (e.g. a QMK/VIA keyboard's Mouse Keys node).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignore_as_mouse: Vec<DeviceMatcher>,
     /// Treat USB devices whose sysfs `removable` attribute is `"fixed"` as internal hardware.
     pub treat_fixed_usb_as_internal: bool,

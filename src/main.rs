@@ -9,6 +9,9 @@ use keyboard_switcher::config::{Config, DEFAULT_CONFIG_PATH};
 use keyboard_switcher::daemon::{DaemonOptions, run_daemon, run_once};
 use keyboard_switcher::input::{DEFAULT_SYSFS_INPUT_ROOT, scan_sysfs_input};
 use keyboard_switcher::policy::{build_initial_config, evaluate_policy, render_config_toml};
+use keyboard_switcher::setup::{
+    DEFAULT_STATE_PATH, SetupOptions, run_setup, run_uninstall,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -73,6 +76,48 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+
+    /// One-command system setup on verified OS profiles (refuses to mutate unverified systems)
+    Setup {
+        /// Preview the detected profile and planned actions without modifying the system
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Overwrite an existing /etc/keyboard-switcher/config.toml instead of keeping it
+        #[arg(long)]
+        force: bool,
+
+        /// Pin currently connected external keyboard/mouse into external allowlists
+        #[arg(long)]
+        pin_external: bool,
+
+        /// Do not prompt interactively for ambiguous composite USB devices
+        #[arg(long)]
+        non_interactive: bool,
+
+        /// Path to the reversible setup ledger file
+        #[arg(long, default_value = DEFAULT_STATE_PATH)]
+        state_file: PathBuf,
+    },
+
+    /// Cleanly revert every system change recorded by `keyboard-switcher setup`
+    Uninstall {
+        /// Preview the revert plan without modifying the system
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Keep /etc/keyboard-switcher/config.toml even if setup created it
+        #[arg(long)]
+        keep_config: bool,
+
+        /// Remove /etc/keyboard-switcher/config.toml even if it existed before setup
+        #[arg(long)]
+        purge_config: bool,
+
+        /// Path to the reversible setup ledger file
+        #[arg(long, default_value = DEFAULT_STATE_PATH)]
+        state_file: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -107,6 +152,39 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             verbose,
         ),
         Command::Reset { all } => cmd_reset(cli.config.as_deref(), &cli.sysfs_root, all),
+        Command::Setup {
+            dry_run,
+            force,
+            pin_external,
+            non_interactive,
+            state_file,
+        } => {
+            let config_path = cli
+                .config
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
+            let opts = SetupOptions {
+                config_path,
+                state_path: state_file,
+                sysfs_root: cli.sysfs_root,
+                dry_run,
+                force_config: force,
+                pin_external,
+                non_interactive,
+            };
+            run_setup(&opts)
+        }
+        Command::Uninstall {
+            dry_run,
+            keep_config,
+            purge_config,
+            state_file,
+        } => run_uninstall(
+            &state_file,
+            &cli.sysfs_root,
+            dry_run,
+            keep_config,
+            purge_config,
+        ),
     }
 }
 

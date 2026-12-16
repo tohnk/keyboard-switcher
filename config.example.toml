@@ -1,0 +1,79 @@
+# Example configuration for keyboard-switcher (Dell Inspiron 15 reference)
+#
+# Recommended workflow on your laptop:
+#   sudo keyboard-switcher init --output /etc/keyboard-switcher/config.toml
+#
+# Switching policy:
+#   - External keyboard only       -> internal keyboard DISABLED, internal trackpad ENABLED
+#   - External keyboard + mouse    -> internal keyboard DISABLED, internal trackpad DISABLED
+#   - External mouse only / none   -> internal keyboard ENABLED,  internal trackpad ENABLED
+
+[general]
+# "inhibited" (default): writes 1/0 to /sys/class/input/inputN/inhibited (cleanest on Wayland/X11/TTY)
+# "grab":                holds EVIOCGRAB on /dev/input/eventN (releases immediately even on SIGKILL)
+backend = "inhibited"
+
+# Milliseconds to wait after a hotplug uevent burst before rescanning /sys/class/input
+debounce_ms = 150
+
+# Periodic safety rescan interval in seconds (0 disables periodic rescan)
+rescan_interval_secs = 5
+
+# Re-enable all inhibited internal devices on clean daemon exit (SIGTERM/SIGINT)
+restore_on_exit = true
+
+[internal]
+# Leave empty to auto-detect internal devices, OR pin your exact Dell Inspiron 15
+# devices via `keyboard-switcher init` (recommended).
+#
+# Typical Dell Inspiron 15 examples (replace with the values from `keyboard-switcher devices`):
+#
+# [[internal.keyboards]]
+# name = "AT Translated Set 2 keyboard"
+# phys = "isa0060/serio0/input0"
+# bus = "i8042"
+#
+# [[internal.touchpads]]
+# name_contains = "Touchpad"
+# bus = "i2c"
+#
+# # Many Dell Inspiron 15 I2C-HID touchpads also expose a sibling "Mouse" input node:
+# [[internal.touchpads]]
+# name_contains = "DELL"
+# bus = "i2c"
+#
+# # Optional: disable Dell WMI hotkeys alongside the internal keyboard if resting your
+# # keyboard on the deck triggers WMI keys.
+# [[internal.extra_keyboard_devices]]
+# name = "Dell WMI hotkeys"
+# bus = "host"
+keyboards = []
+touchpads = []
+extra_keyboard_devices = []
+
+[external]
+# If non-empty, ONLY matching external devices trigger keyboard/mouse detection.
+# Run `keyboard-switcher init --pin-external` with your preferred peripherals plugged in
+# to populate these automatically.
+keyboard_allowlist = []
+mouse_allowlist = []
+
+# Devices completely ignored by external detection (e.g., YubiKey OTP keyboard):
+# [[external.ignore_devices]]
+# vid_pid = "1050:*"
+ignore_devices = []
+
+# Ignore a gaming mouse's secondary HID macro-keyboard interface so plugging in ONLY
+# that mouse does not disable the laptop keyboard:
+# [[external.ignore_as_keyboard]]
+# name_contains = "Gaming Mouse"
+ignore_as_keyboard = []
+
+# Ignore a QMK/VIA keyboard's virtual Mouse Keys interface so plugging in ONLY that
+# keyboard does not disable the laptop trackpad:
+# [[external.ignore_as_mouse]]
+# name_contains = "Keychron"
+ignore_as_mouse = []
+
+# Treat USB devices whose sysfs `removable` attribute is "fixed" as internal hardware.
+treat_fixed_usb_as_internal = true

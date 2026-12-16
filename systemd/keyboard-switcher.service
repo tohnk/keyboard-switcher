@@ -1,0 +1,22 @@
+[Unit]
+Description=Automatic laptop keyboard and trackpad switcher
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/keyboard-switcher run --config /etc/keyboard-switcher/config.toml
+# Safety belt: ensure managed internal devices are re-enabled even if the daemon is killed abruptly.
+ExecStopPost=-/usr/local/bin/keyboard-switcher reset --config /etc/keyboard-switcher/config.toml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+# Hardening (note: ProtectKernelTunables must stay off because /sys/class/input/*/inhibited is under /sys)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

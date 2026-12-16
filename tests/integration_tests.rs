@@ -1,0 +1,831 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+
+use keyboard_switcher::backend::{
+    DryRunController, SysfsInhibitedController, reset_inhibited_devices,
+};
+use keyboard_switcher::config::{Config, DeviceMatcher};
+use keyboard_switcher::daemon::{parse_uevent_is_input, reconcile_once};
+use keyboard_switcher::input::{
+    BusType, CapabilityMask, bus, codes, find_composite_usb_devices, scan_sysfs_input,
+};
+use keyboard_switcher::policy::{
+    DeviceRole, build_initial_config, evaluate_policy, render_config_toml,
+};
+
+struct FakeInputDeviceSpec<'a> {
+    sysfs_name: &'a str,
+    name: &'a str,
+    phys: &'a str,
+    bus_raw: u16,
+    vendor: u16,
+    product: u16,
+    ev_bits: &'a [u16],
+    key_bits: &'a [u16],
+    rel_bits: &'a [u16],
+    abs_bits: &'a [u16],
+    prop_bits: &'a [u16],
+    inhibited: bool,
+    event_node: Option<&'a str>,
+}
+
+fn format_bitmap_64(bits: &[u16]) -> String {
+    if bits.is_empty() {
+        return "0".to_string();
+    }
+    let max_bit = *bits.iter().max().unwrap_or(&0);
+    let num_words = (usize::from(max_bit) / 64) + 1;
+    let mut words = vec![0u64; num_words];
+    for &b in bits {
+        words[usize::from(b) / 64] |= 1u64 << (usize::from(b) % 64);
+    }
+    words
+        .into_iter()
+        .rev()
+        .map(|w| format!("{w:x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn all_alpha_keys() -> Vec<u16> {
+    let mut keys = Vec::new();
+    keys.extend(codes::KEY_Q..=codes::KEY_P);
+    keys.extend(codes::KEY_A..=codes::KEY_L);
+    keys.extend(codes::KEY_Z..=codes::KEY_M);
+    keys
+}
+
+fn create_fake_device(root: &Path, spec: &FakeInputDeviceSpec<'_>) -> PathBuf {
+    let dir = root.join(spec.sysfs_name);
+    fs::create_dir_all(dir.join("id")).unwrap();
+    fs::create_dir_all(dir.join("capabilities")).unwrap();
+
+    fs::write(dir.join("name"), format!("{}\n", spec.name)).unwrap();
+    fs::write(dir.join("phys"), format!("{}\n", spec.phys)).unwrap();
+    fs::write(dir.join("uniq"), "\n").unwrap();
+    fs::write(dir.join("id/bustype"), format!("{:04x}\n", spec.bus_raw)).unwrap();
+    fs::write(dir.join("id/vendor"), format!("{:04x}\n", spec.vendor)).unwrap();
+    fs::write(dir.join("id/product"), format!("{:04x}\n", spec.product)).unwrap();
+    fs::write(dir.join("id/version"), "0111\n").unwrap();
+
+    fs::write(
+        dir.join("capabilities/ev"),
+        format!("{}\n", format_bitmap_64(spec.ev_bits)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("capabilities/key"),
+        format!("{}\n", format_bitmap_64(spec.key_bits)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("capabilities/rel"),
+        format!("{}\n", format_bitmap_64(spec.rel_bits)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("capabilities/abs"),
+        format!("{}\n", format_bitmap_64(spec.abs_bits)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("capabilities/prop"),
+        format!("{}\n", format_bitmap_64(spec.prop_bits)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("inhibited"),
+        if spec.inhibited { "1\n" } else { "0\n" },
+    )
+    .unwrap();
+
+    if let Some(ev_name) = spec.event_node {
+        fs::create_dir_all(dir.join(ev_name)).unwrap();
+    }
+
+    dir
+}
+
+fn read_inhibited_flag(root: &Path, sysfs_name: &str) -> bool {
+    fs::read_to_string(root.join(sysfs_name).join("inhibited"))
+        .unwrap()
+        .trim()
+        == "1"
+}
+
+fn populate_dell_inspiron_15_base(root: &Path) {
+    let alpha = all_alpha_keys();
+
+    // Two ACPI Power Button entries (common on x86 laptops).
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input0",
+            name: "Power Button",
+            phys: "PNP0C0C/button/input0",
+            bus_raw: bus::HOST,
+            vendor: 0x0000,
+            product: 0x0001,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &[116], // KEY_POWER
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event0"),
+        },
+    );
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input1",
+            name: "Power Button",
+            phys: "LNXPWRBN/button/input0",
+            bus_raw: bus::HOST,
+            vendor: 0x0000,
+            product: 0x0001,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &[116],
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event1"),
+        },
+    );
+
+    // Built-in PS/2 keyboard.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input3",
+            name: "AT Translated Set 2 keyboard",
+            phys: "isa0060/serio0/input0",
+            bus_raw: bus::I8042,
+            vendor: 0x0001,
+            product: 0x0001,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event3"),
+        },
+    );
+
+    // Dell WMI hotkeys (media keys only, not a full keyboard).
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input7",
+            name: "Dell WMI hotkeys",
+            phys: "wmi/input0",
+            bus_raw: bus::HOST,
+            vendor: 0x0000,
+            product: 0x0000,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &[113, 114, 115], // Volume keys
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event7"),
+        },
+    );
+
+    // Dell Inspiron 15 I2C-HID touchpad sibling "Mouse" node (must be internal touchpad, NOT external mouse).
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input10",
+            name: "DELL0A78:00 04F3:311C Mouse",
+            phys: "i2c-DELL0A78:00",
+            bus_raw: bus::I2C,
+            vendor: 0x04f3,
+            product: 0x311c,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[codes::BTN_LEFT],
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event10"),
+        },
+    );
+
+    // Dell Inspiron 15 I2C-HID primary Touchpad node.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input11",
+            name: "DELL0A78:00 04F3:311C Touchpad",
+            phys: "i2c-DELL0A78:00",
+            bus_raw: bus::I2C,
+            vendor: 0x04f3,
+            product: 0x311c,
+            ev_bits: &[codes::EV_KEY, codes::EV_ABS],
+            key_bits: &[codes::BTN_LEFT, codes::BTN_TOOL_FINGER, codes::BTN_TOUCH],
+            rel_bits: &[],
+            abs_bits: &[
+                codes::ABS_X,
+                codes::ABS_Y,
+                codes::ABS_MT_POSITION_X,
+                codes::ABS_MT_POSITION_Y,
+            ],
+            prop_bits: &[codes::INPUT_PROP_POINTER, codes::INPUT_PROP_BUTTONPAD],
+            inhibited: false,
+            event_node: Some("event11"),
+        },
+    );
+
+    // Optional built-in touchscreen (must never be confused with touchpad or disabled).
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input12",
+            name: "ELAN2514:00 04F3:2C1A Touchscreen",
+            phys: "i2c-ELAN2514:00",
+            bus_raw: bus::I2C,
+            vendor: 0x04f3,
+            product: 0x2c1a,
+            ev_bits: &[codes::EV_KEY, codes::EV_ABS],
+            key_bits: &[codes::BTN_TOUCH],
+            rel_bits: &[],
+            abs_bits: &[
+                codes::ABS_X,
+                codes::ABS_Y,
+                codes::ABS_MT_POSITION_X,
+                codes::ABS_MT_POSITION_Y,
+            ],
+            prop_bits: &[codes::INPUT_PROP_DIRECT],
+            inhibited: false,
+            event_node: Some("event12"),
+        },
+    );
+
+    // Virtual uinput keyboard (e.g. keyd / kmonad) must never trigger external keyboard state.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input15",
+            name: "keyd virtual keyboard",
+            phys: "",
+            bus_raw: bus::VIRTUAL,
+            vendor: 0x0fac,
+            product: 0x0ade,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event15"),
+        },
+    );
+}
+
+#[test]
+fn capability_mask_parses_64bit_and_32bit_sysfs_bitmaps() {
+    // Word 0 has bits 16..=25 (0x03ff_0000), 30..=38 (0x007f_c000_0000), 44..=50 (0x0007_f000_0000_0000)
+    // => 0x0007_f07f_c3ff_0000; word 4 has BTN_LEFT (0x110 = 272 = 4*64 + 16 => 0x10000).
+    let raw_64 = "10000 0 0 0 7f07fc3ff0000";
+    let mask_64 = CapabilityMask::parse_sysfs_with_word_bits(raw_64, 64).unwrap();
+    assert!(mask_64.test_bit(codes::KEY_Q));
+    assert!(mask_64.test_bit(codes::KEY_P));
+    assert!(mask_64.test_bit(codes::KEY_A));
+    assert!(mask_64.test_bit(codes::KEY_L));
+    assert!(mask_64.test_bit(codes::KEY_Z));
+    assert!(mask_64.test_bit(codes::KEY_M));
+    assert!(mask_64.test_bit(codes::BTN_LEFT));
+    assert!(!mask_64.test_bit(codes::BTN_TOUCH));
+
+    // Same BTN_LEFT (bit 272 = 8*32 + 16) in 32-bit kernel sysfs output.
+    let raw_32 = "10000 0 0 0 0 0 0 0 0";
+    let mask_32 = CapabilityMask::parse_sysfs_with_word_bits(raw_32, 32).unwrap();
+    assert!(mask_32.test_bit(codes::BTN_LEFT));
+    assert!(!mask_32.test_bit(codes::BTN_TOOL_FINGER));
+
+    assert!(CapabilityMask::parse_sysfs("not_hex").is_err());
+}
+
+#[test]
+fn dell_inspiron_15_four_state_policy_matrix_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+
+    let cfg = Config::default();
+    let mut ctrl = SysfsInhibitedController::new(false);
+
+    // State 1: Laptop only -> internal keyboard ENABLED, internal trackpad ENABLED.
+    let out1 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
+    assert!(out1.errors.is_empty());
+    assert!(!out1.evaluation.disable_internal_keyboard);
+    assert!(!out1.evaluation.disable_internal_touchpad);
+    assert_eq!(out1.evaluation.internal_keyboards.len(), 1);
+    assert_eq!(out1.evaluation.internal_touchpads.len(), 2); // Both Touchpad and sibling I2C Mouse
+    assert_eq!(out1.evaluation.external_keyboards.len(), 0);
+    assert_eq!(out1.evaluation.external_mice.len(), 0);
+    assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input10"));
+    assert!(!read_inhibited_flag(root, "input11"));
+    assert!(!read_inhibited_flag(root, "input12"));
+
+    // State 2: External USB mouse ONLY -> STILL leave everything enabled!
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input20",
+            name: "Logitech MX Master 3S",
+            phys: "usb-0000:00:14.0-1/input0",
+            bus_raw: bus::USB,
+            vendor: 0x046d,
+            product: 0xb034,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[codes::BTN_LEFT],
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event20"),
+        },
+    );
+    let out2 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
+    assert!(out2.errors.is_empty());
+    assert_eq!(out2.evaluation.external_keyboards.len(), 0);
+    assert_eq!(out2.evaluation.external_mice.len(), 1);
+    assert!(!out2.evaluation.disable_internal_keyboard);
+    assert!(!out2.evaluation.disable_internal_touchpad);
+    assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input10"));
+    assert!(!read_inhibited_flag(root, "input11"));
+
+    // State 3: External keyboard ONLY (unplug mouse, plug in keyboard)
+    // -> internal keyboard DISABLED, internal trackpad ENABLED!
+    fs::remove_dir_all(root.join("input20")).unwrap();
+    let alpha = all_alpha_keys();
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input21",
+            name: "Keychron K2",
+            phys: "usb-0000:00:14.0-2/input0",
+            bus_raw: bus::USB,
+            vendor: 0x3434,
+            product: 0x0101,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event21"),
+        },
+    );
+    let out3 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
+    assert!(out3.errors.is_empty());
+    assert!(out3.evaluation.disable_internal_keyboard);
+    assert!(!out3.evaluation.disable_internal_touchpad);
+    assert!(read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input10"));
+    assert!(!read_inhibited_flag(root, "input11"));
+    assert!(!read_inhibited_flag(root, "input12"));
+
+    // State 4: External keyboard + Bluetooth mouse
+    // -> internal keyboard DISABLED AND both I2C trackpad nodes DISABLED (touchscreen untouched)!
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input22",
+            name: "MX Anywhere 3 Mouse",
+            phys: "aa:bb:cc:dd:ee:ff",
+            bus_raw: bus::BLUETOOTH,
+            vendor: 0x046d,
+            product: 0xb025,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[codes::BTN_LEFT],
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event22"),
+        },
+    );
+    let out4 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
+    assert!(out4.errors.is_empty());
+    assert!(out4.evaluation.disable_internal_keyboard);
+    assert!(out4.evaluation.disable_internal_touchpad);
+    assert!(read_inhibited_flag(root, "input3"));
+    assert!(read_inhibited_flag(root, "input10"));
+    assert!(read_inhibited_flag(root, "input11"));
+    assert!(!read_inhibited_flag(root, "input12"));
+
+    // Unplug keyboard while Bluetooth mouse stays connected -> everything re-enabled!
+    fs::remove_dir_all(root.join("input21")).unwrap();
+    let out5 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
+    assert!(out5.errors.is_empty());
+    assert!(!out5.evaluation.disable_internal_keyboard);
+    assert!(!out5.evaluation.disable_internal_touchpad);
+    assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input10"));
+    assert!(!read_inhibited_flag(root, "input11"));
+}
+
+#[test]
+fn composite_usb_gaming_mouse_and_qmk_keyboard_handling() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+
+    let alpha = all_alpha_keys();
+    // Gaming mouse exposing BOTH mouse and macro-keyboard interfaces on the same USB device.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input30",
+            name: "Logitech G502 HERO Gaming Mouse",
+            phys: "usb-0000:00:14.0-3/input0",
+            bus_raw: bus::USB,
+            vendor: 0x046d,
+            product: 0xc08b,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[codes::BTN_LEFT],
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event30"),
+        },
+    );
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input31",
+            name: "Logitech G502 HERO Gaming Mouse Keyboard",
+            phys: "usb-0000:00:14.0-3/input1",
+            bus_raw: bus::USB,
+            vendor: 0x046d,
+            product: 0xc08b,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event31"),
+        },
+    );
+
+    let devices = scan_sysfs_input(root).unwrap();
+    let composites = find_composite_usb_devices(&devices);
+    assert_eq!(composites.len(), 1);
+    assert_eq!(composites[0].vid_pid, "046d:c08b");
+
+    // Ignoring the gaming mouse as a keyboard keeps internal keyboard enabled when only the mouse is plugged in.
+    let mut cfg = Config::default();
+    cfg.external.ignore_as_keyboard.push(DeviceMatcher {
+        vid_pid: Some("046d:c08b".to_string()),
+        ..Default::default()
+    });
+    let eval = evaluate_policy(&devices, &cfg);
+    assert_eq!(eval.external_keyboards.len(), 0);
+    assert_eq!(eval.external_mice.len(), 1);
+    assert!(!eval.disable_internal_keyboard);
+    assert!(!eval.disable_internal_touchpad);
+
+    // Now plug in a QMK keyboard that also exposes a virtual Mouse Keys node, and ignore it as a mouse.
+    fs::remove_dir_all(root.join("input30")).unwrap();
+    fs::remove_dir_all(root.join("input31")).unwrap();
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input32",
+            name: "Keychron Q1",
+            phys: "usb-0000:00:14.0-4/input0",
+            bus_raw: bus::USB,
+            vendor: 0x3434,
+            product: 0x0104,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event32"),
+        },
+    );
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input33",
+            name: "Keychron Q1 Mouse",
+            phys: "usb-0000:00:14.0-4/input1",
+            bus_raw: bus::USB,
+            vendor: 0x3434,
+            product: 0x0104,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[codes::BTN_LEFT],
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event33"),
+        },
+    );
+
+    cfg.external.ignore_as_mouse.push(DeviceMatcher {
+        vid_pid: Some("3434:0104".to_string()),
+        ..Default::default()
+    });
+    let devices2 = scan_sysfs_input(root).unwrap();
+    let eval2 = evaluate_policy(&devices2, &cfg);
+    assert_eq!(eval2.external_keyboards.len(), 1);
+    assert_eq!(eval2.external_mice.len(), 0);
+    assert!(eval2.disable_internal_keyboard);
+    assert!(!eval2.disable_internal_touchpad);
+}
+
+#[test]
+fn fixed_usb_keyboard_treated_as_internal_and_yubikey_ignored() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let alpha = all_alpha_keys();
+
+    // Simulate a USB device hierarchy with an ancestor `removable` file set to "fixed".
+    let usb_device_dir = root.join("usb_bus/1-5");
+    let fixed_input = usb_device_dir.join("1-5:1.0/input/input4");
+    fs::create_dir_all(fixed_input.join("id")).unwrap();
+    fs::create_dir_all(fixed_input.join("capabilities")).unwrap();
+    fs::write(usb_device_dir.join("removable"), "fixed\n").unwrap();
+    fs::write(fixed_input.join("name"), "Internal USB Keyboard\n").unwrap();
+    fs::write(fixed_input.join("phys"), "usb-0000:00:14.0-5/input0\n").unwrap();
+    fs::write(fixed_input.join("id/bustype"), format!("{:04x}\n", bus::USB)).unwrap();
+    fs::write(fixed_input.join("id/vendor"), "413c\n").unwrap();
+    fs::write(fixed_input.join("id/product"), "8199\n").unwrap();
+    fs::write(fixed_input.join("capabilities/ev"), format!("{}\n", format_bitmap_64(&[codes::EV_KEY]))).unwrap();
+    fs::write(fixed_input.join("capabilities/key"), format!("{}\n", format_bitmap_64(&alpha))).unwrap();
+    fs::write(fixed_input.join("inhibited"), "0\n").unwrap();
+
+    let class_dir = root.join("class_input");
+    fs::create_dir_all(&class_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&fixed_input, class_dir.join("input4")).unwrap();
+
+    // Also add a YubiKey OTP keyboard (vendor 1050).
+    create_fake_device(
+        &class_dir,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input9",
+            name: "Yubico YubiKey OTP+FIDO+CCID",
+            phys: "usb-0000:00:14.0-6/input0",
+            bus_raw: bus::USB,
+            vendor: 0x1050,
+            product: 0x0407,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: None,
+        },
+    );
+
+    let devices = scan_sysfs_input(&class_dir).unwrap();
+    assert_eq!(devices[0].bus, BusType::Usb);
+    assert_eq!(devices[0].usb_removable.as_deref(), Some("fixed"));
+
+    let mut cfg = Config::default();
+    cfg.external.ignore_devices.push(DeviceMatcher {
+        vid_pid: Some("1050:*".to_string()),
+        ..Default::default()
+    });
+
+    let eval = evaluate_policy(&devices, &cfg);
+    assert_eq!(eval.internal_keyboards.len(), 1);
+    assert_eq!(eval.internal_keyboards[0].name, "Internal USB Keyboard");
+    assert_eq!(eval.external_keyboards.len(), 0);
+    assert!(!eval.disable_internal_keyboard);
+}
+
+#[test]
+fn init_generates_valid_roundtrip_toml_with_dell_notes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+
+    let devices = scan_sysfs_input(root).unwrap();
+    let (cfg, notes) = build_initial_config(&devices, false);
+    assert_eq!(cfg.internal.keyboards.len(), 1);
+    assert_eq!(cfg.internal.touchpads.len(), 2);
+
+    // Power Button note should be deduplicated (only once despite two Power Button nodes).
+    let power_notes = notes.iter().filter(|n| n.contains("Power Button")).count();
+    assert_eq!(power_notes, 1);
+    assert!(notes.iter().any(|n| n.contains("Dell WMI hotkeys")));
+
+    let rendered = render_config_toml(&cfg, &notes).unwrap();
+    let reparsed = Config::parse_toml(&rendered).unwrap();
+    assert_eq!(reparsed, cfg);
+
+    // Confirm pinned config still classifies all Inspiron 15 internal devices and Touchscreen accurately.
+    let eval = evaluate_policy(&devices, &reparsed);
+    assert_eq!(eval.internal_keyboards.len(), 1);
+    assert_eq!(eval.internal_touchpads.len(), 2);
+    assert!(
+        eval.classified
+            .iter()
+            .any(|c| c.device.sysfs_name == "input12" && c.role == DeviceRole::Touchscreen)
+    );
+}
+
+#[test]
+fn drop_guard_restores_inhibited_devices_and_dry_run_makes_no_writes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+    let alpha = all_alpha_keys();
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input25",
+            name: "HHKB Professional",
+            phys: "usb-0000:00:14.0-2/input0",
+            bus_raw: bus::USB,
+            vendor: 0x04fe,
+            product: 0x0021,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: None,
+        },
+    );
+
+    let cfg = Config::default();
+
+    // Dry-run reports a change but leaves disk untouched.
+    let mut dry = DryRunController::default();
+    let dry_out = reconcile_once(root, &cfg, &mut dry).unwrap();
+    assert_eq!(dry_out.changes.len(), 1);
+    assert!(dry_out.changes[0].disabled);
+    assert!(!read_inhibited_flag(root, "input3"));
+
+    // Real controller with restore_on_drop = true inhibits while alive, restores on drop.
+    {
+        let mut ctrl = SysfsInhibitedController::new(true);
+        let out = reconcile_once(root, &cfg, &mut ctrl).unwrap();
+        assert_eq!(out.changes.len(), 1);
+        assert!(read_inhibited_flag(root, "input3"));
+    }
+    assert!(!read_inhibited_flag(root, "input3"));
+
+    // Emergency reset_inhibited_devices clears manually inhibited files.
+    fs::write(root.join("input3/inhibited"), "1\n").unwrap();
+    let devices = scan_sysfs_input(root).unwrap();
+    let reset_res = reset_inhibited_devices(&devices);
+    assert!(reset_res.iter().any(|(_, r)| matches!(r, Ok(true))));
+    assert!(!read_inhibited_flag(root, "input3"));
+}
+
+#[test]
+fn config_validation_rejects_empty_and_malformed_matchers() {
+    let empty_matcher = r#"
+[internal]
+keyboards = [{}]
+"#;
+    assert!(Config::parse_toml(empty_matcher).is_err());
+
+    let bad_vid_pid = r#"
+[external]
+ignore_devices = [{ vid_pid = "*:*" }]
+"#;
+    assert!(Config::parse_toml(bad_vid_pid).is_err());
+
+    let bad_bus = r#"
+[internal]
+keyboards = [{ bus = "firewire" }]
+"#;
+    assert!(Config::parse_toml(bad_bus).is_err());
+
+    // Shipped example config must always parse and validate cleanly.
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+    let example_cfg = Config::load(&example_path).unwrap();
+    example_cfg.validate().unwrap();
+}
+
+#[test]
+fn netlink_uevent_filter_detects_input_subsystem_only() {
+    let input_add = b"add@/devices/pci0000:00/usb1/input/input21\0ACTION=add\0SUBSYSTEM=input\0SEQNUM=42\0";
+    assert!(parse_uevent_is_input(input_add));
+
+    let usb_only = b"add@/devices/pci0000:00/usb1\0ACTION=add\0SUBSYSTEM=usb\0SEQNUM=41\0";
+    assert!(!parse_uevent_is_input(usb_only));
+
+    let prefix_mismatch = b"change@/devices/foo\0SUBSYSTEM=input_extra\0";
+    assert!(!parse_uevent_is_input(prefix_mismatch));
+}
+
+#[test]
+fn cli_end_to_end_init_status_run_once_and_reset() {
+    let tmp = TempDir::new().unwrap();
+    let sysfs = tmp.path().join("sysfs");
+    let cfg_path = tmp.path().join("config.toml");
+    populate_dell_inspiron_15_base(&sysfs);
+
+    let bin = env!("CARGO_BIN_EXE_keyboard-switcher");
+
+    // 1. `init` writes a tailored config file for the Inspiron 15 fixture.
+    let init_out = std::process::Command::new(bin)
+        .args([
+            "--sysfs-root",
+            sysfs.to_str().unwrap(),
+            "init",
+            "--output",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(cfg_path.exists());
+
+    // 2. Plug in an external USB keyboard, run `devices`, `status`, and `run --once`.
+    let alpha = all_alpha_keys();
+    create_fake_device(
+        &sysfs,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input40",
+            name: "Leopold FC660M",
+            phys: "usb-0000:00:14.0-1/input0",
+            bus_raw: bus::USB,
+            vendor: 0x0853,
+            product: 0x0134,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event40"),
+        },
+    );
+
+    let dev_out = std::process::Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--sysfs-root",
+            sysfs.to_str().unwrap(),
+            "devices",
+        ])
+        .output()
+        .unwrap();
+    assert!(dev_out.status.success());
+    let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
+    assert!(dev_stdout.contains("internal-keyboard"));
+    assert!(dev_stdout.contains("internal-touchpad"));
+    assert!(dev_stdout.contains("external-keyboard"));
+
+    let run_out = std::process::Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--sysfs-root",
+            sysfs.to_str().unwrap(),
+            "run",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run --once failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(read_inhibited_flag(&sysfs, "input3"));
+    assert!(!read_inhibited_flag(&sysfs, "input10"));
+    assert!(!read_inhibited_flag(&sysfs, "input11"));
+
+    // 3. `reset` re-enables the inhibited internal keyboard.
+    let reset_out = std::process::Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--sysfs-root",
+            sysfs.to_str().unwrap(),
+            "reset",
+        ])
+        .output()
+        .unwrap();
+    assert!(reset_out.status.success());
+    assert!(!read_inhibited_flag(&sysfs, "input3"));
+}

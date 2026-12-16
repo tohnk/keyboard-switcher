@@ -29,6 +29,7 @@ pub mod codes {
     pub const KEY_L: u16 = 38;
     pub const KEY_Z: u16 = 44;
     pub const KEY_M: u16 = 50;
+    pub const KEY_POWER: u16 = 116;
 
     pub const BTN_LEFT: u16 = 0x110;
     pub const BTN_TOOL_FINGER: u16 = 0x145;
@@ -271,6 +272,12 @@ impl InputDevice {
             && self.key_caps.has_range(codes::KEY_Q, codes::KEY_P)
             && self.key_caps.has_range(codes::KEY_A, codes::KEY_L)
             && self.key_caps.has_range(codes::KEY_Z, codes::KEY_M)
+    }
+
+    /// Returns true if the device advertises `EV_KEY` and `KEY_POWER` (116),
+    /// e.g. ACPI `Power Button` or `Intel HID 5 button array`.
+    pub fn is_power_button_cap(&self) -> bool {
+        self.ev_caps.test_bit(codes::EV_KEY) && self.key_caps.test_bit(codes::KEY_POWER)
     }
 
     /// Returns true if the device has direct-mapped touch coordinates (touchscreen / pen display).

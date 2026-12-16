@@ -7,6 +7,7 @@ use crate::input::{BusType, CompositeUsbWarning, InputDevice, find_composite_usb
 pub enum DeviceRole {
     InternalKeyboard,
     InternalTouchpad,
+    InternalPowerButton,
     ExternalKeyboard,
     ExternalMouse,
     ExternalKeyboardAndMouse,
@@ -19,6 +20,7 @@ impl fmt::Display for DeviceRole {
         match self {
             Self::InternalKeyboard => f.write_str("internal-keyboard"),
             Self::InternalTouchpad => f.write_str("internal-touchpad"),
+            Self::InternalPowerButton => f.write_str("internal-power"),
             Self::ExternalKeyboard => f.write_str("external-keyboard"),
             Self::ExternalMouse => f.write_str("external-mouse"),
             Self::ExternalKeyboardAndMouse => f.write_str("external-kb+mouse"),
@@ -40,10 +42,12 @@ pub struct PolicyEvaluation {
     pub classified: Vec<ClassifiedDevice>,
     pub internal_keyboards: Vec<InputDevice>,
     pub internal_touchpads: Vec<InputDevice>,
+    pub internal_power_buttons: Vec<InputDevice>,
     pub external_keyboards: Vec<InputDevice>,
     pub external_mice: Vec<InputDevice>,
     pub disable_internal_keyboard: bool,
     pub disable_internal_touchpad: bool,
+    pub disable_internal_power_button: bool,
     pub composite_warnings: Vec<CompositeUsbWarning>,
 }
 
@@ -52,29 +56,44 @@ impl PolicyEvaluation {
         match (
             !self.external_keyboards.is_empty(),
             !self.external_mice.is_empty(),
+            self.disable_internal_power_button,
         ) {
-            (false, false) => "laptop only -> internal keyboard ENABLED, internal trackpad ENABLED",
-            (false, true) => {
-                "external mouse only -> internal keyboard ENABLED, internal trackpad ENABLED"
+            (false, false, _) => {
+                "laptop only -> internal keyboard ENABLED, trackpad ENABLED, power button ENABLED"
             }
-            (true, false) => {
-                "external keyboard only -> internal keyboard DISABLED, internal trackpad ENABLED"
+            (false, true, _) => {
+                "external mouse only -> internal keyboard ENABLED, trackpad ENABLED, power button ENABLED"
             }
-            (true, true) => {
-                "external keyboard + mouse -> internal keyboard DISABLED, internal trackpad DISABLED"
+            (true, false, true) => {
+                "external keyboard only -> internal keyboard & power button DISABLED, trackpad ENABLED"
+            }
+            (true, false, false) => {
+                "external keyboard only -> internal keyboard DISABLED, trackpad & power button ENABLED"
+            }
+            (true, true, true) => {
+                "external keyboard + mouse -> internal keyboard, power button & trackpad DISABLED"
+            }
+            (true, true, false) => {
+                "external keyboard + mouse -> internal keyboard & trackpad DISABLED, power button ENABLED"
             }
         }
     }
 
     /// Returns desired `(device, should_disable)` state for every managed internal device.
     pub fn desired_internal_states(&self) -> Vec<(&InputDevice, bool)> {
-        let mut states =
-            Vec::with_capacity(self.internal_keyboards.len() + self.internal_touchpads.len());
+        let mut states = Vec::with_capacity(
+            self.internal_keyboards.len()
+                + self.internal_touchpads.len()
+                + self.internal_power_buttons.len(),
+        );
         for dev in &self.internal_keyboards {
             states.push((dev, self.disable_internal_keyboard));
         }
         for dev in &self.internal_touchpads {
             states.push((dev, self.disable_internal_touchpad));
+        }
+        for dev in &self.internal_power_buttons {
+            states.push((dev, self.disable_internal_power_button));
         }
         states
     }
@@ -109,6 +128,13 @@ pub fn classify_device(dev: &InputDevice, config: &Config) -> ClassifiedDevice {
             device: dev.clone(),
             role: DeviceRole::InternalTouchpad,
             reason: "matched internal.touchpads".to_string(),
+        };
+    }
+    if matches_any(&config.internal.power_buttons, dev) {
+        return ClassifiedDevice {
+            device: dev.clone(),
+            role: DeviceRole::InternalPowerButton,
+            reason: "matched internal.power_buttons".to_string(),
         };
     }
 
@@ -151,6 +177,14 @@ pub fn classify_device(dev: &InputDevice, config: &Config) -> ClassifiedDevice {
                 device: dev.clone(),
                 role: DeviceRole::InternalTouchpad,
                 reason: reason.to_string(),
+            };
+        }
+
+        if config.internal.power_buttons.is_empty() && dev.is_power_button_cap() {
+            return ClassifiedDevice {
+                device: dev.clone(),
+                role: DeviceRole::InternalPowerButton,
+                reason: "auto-detected internal power button (KEY_POWER)".to_string(),
             };
         }
 
@@ -255,6 +289,7 @@ pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvalua
     let mut classified = Vec::with_capacity(devices.len());
     let mut internal_keyboards = Vec::new();
     let mut internal_touchpads = Vec::new();
+    let mut internal_power_buttons = Vec::new();
     let mut external_keyboards = Vec::new();
     let mut external_mice = Vec::new();
 
@@ -263,6 +298,7 @@ pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvalua
         match item.role {
             DeviceRole::InternalKeyboard => internal_keyboards.push(dev.clone()),
             DeviceRole::InternalTouchpad => internal_touchpads.push(dev.clone()),
+            DeviceRole::InternalPowerButton => internal_power_buttons.push(dev.clone()),
             DeviceRole::ExternalKeyboard => external_keyboards.push(dev.clone()),
             DeviceRole::ExternalMouse => external_mice.push(dev.clone()),
             DeviceRole::ExternalKeyboardAndMouse => {
@@ -281,10 +317,12 @@ pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvalua
         classified,
         internal_keyboards,
         internal_touchpads,
+        internal_power_buttons,
         external_keyboards,
         external_mice,
         disable_internal_keyboard: has_ext_kb,
         disable_internal_touchpad: has_ext_kb && has_ext_mouse,
+        disable_internal_power_button: config.internal.disable_power_button && has_ext_kb,
         composite_warnings: find_composite_usb_devices(devices),
     }
 }
@@ -303,6 +341,11 @@ pub fn build_initial_config(devices: &[InputDevice], pin_external: bool) -> (Con
         .collect();
     cfg.internal.touchpads = eval
         .internal_touchpads
+        .iter()
+        .map(DeviceMatcher::from_internal_device)
+        .collect();
+    cfg.internal.power_buttons = eval
+        .internal_power_buttons
         .iter()
         .map(DeviceMatcher::from_internal_device)
         .collect();
@@ -344,12 +387,12 @@ pub fn build_initial_config(devices: &[InputDevice], pin_external: bool) -> (Con
                 dev.name, dev.sysfs_name
             ));
         }
-        if !noted_power_button && dev.name.eq_ignore_ascii_case("power button") {
+        if !noted_power_button && dev.is_power_button_cap() && dev.bus.is_internal_bus() {
             noted_power_button = true;
             notes.push(
-                "Detected 'Power Button'. Not disabled by default; short presses can be \
-                 ignored via systemd-logind (HandlePowerKey=ignore), but a 4-10s physical \
-                 long press is handled by firmware/EC and cannot be blocked in software."
+                "Internal power button device(s) will be inhibited by default whenever an \
+                 external keyboard is connected (blocking accidental short presses). Note that \
+                 a 4-10s physical hold is handled by firmware/EC and cannot be blocked in software."
                     .to_string(),
             );
         }

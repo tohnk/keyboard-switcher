@@ -49,6 +49,11 @@ restore_on_exit = true
 # bus = "host"
 keyboards = []
 touchpads = []
+# Disable internal power button device(s) (ACPI "Power Button", "Intel HID 5 button array")
+# whenever the internal keyboard is disabled (blocks accidental short presses; 4-10s firmware
+# holds still cannot be blocked in software).
+disable_power_button = true
+power_buttons = []
 extra_keyboard_devices = []
 
 [external]

@@ -160,13 +160,14 @@ fn cmd_devices(config_path: Option<&Path>, sysfs_root: &Path) -> Result<(), Stri
             dev.name
         );
         println!(
-            "         phys='{}'{} | caps=[kb={} tp={} mouse={} ts={}] | {}",
+            "         phys='{}'{} | caps=[kb={} tp={} mouse={} ts={} pwr={}] | {}",
             dev.phys,
             removable_str,
             dev.has_full_keyboard_keys(),
             dev.is_touchpad_cap(),
             dev.is_mouse_cap(),
             dev.is_touchscreen_cap(),
+            dev.is_power_button_cap(),
             item.reason
         );
     }
@@ -274,9 +275,10 @@ fn cmd_init(
 
     println!("Wrote configuration to {}", output.display());
     println!(
-        "Pinned {} internal keyboard(s) and {} internal touchpad/pointer node(s).",
+        "Pinned {} internal keyboard(s), {} internal touchpad/pointer node(s), and {} internal power button(s).",
         cfg.internal.keyboards.len(),
-        cfg.internal.touchpads.len()
+        cfg.internal.touchpads.len(),
+        cfg.internal.power_buttons.len()
     );
     if pin_external {
         println!(
@@ -332,6 +334,7 @@ fn cmd_reset(config_path: Option<&Path>, sysfs_root: &Path, all: bool) -> Result
         let eval = evaluate_policy(&devices, &cfg);
         let mut combined = eval.internal_keyboards;
         combined.extend(eval.internal_touchpads);
+        combined.extend(eval.internal_power_buttons);
         combined
     };
 

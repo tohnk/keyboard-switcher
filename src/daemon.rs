@@ -84,6 +84,24 @@ pub fn reconcile_once(
         }
     }
 
+    for dev in &evaluation.internal_power_buttons {
+        match controller.set_disabled(dev, evaluation.disable_internal_power_button) {
+            Ok(true) => changes.push(DeviceChange {
+                sysfs_name: dev.sysfs_name.clone(),
+                device_name: dev.name.clone(),
+                role_label: "internal-power-button",
+                disabled: evaluation.disable_internal_power_button,
+            }),
+            Ok(false) => {}
+            Err(err) => errors.push(format!(
+                "failed to {} internal-power-button '{}' ({}): {err}",
+                action_verb(evaluation.disable_internal_power_button),
+                dev.name,
+                dev.sysfs_name
+            )),
+        }
+    }
+
     Ok(ReconcileOutcome {
         evaluation,
         changes,

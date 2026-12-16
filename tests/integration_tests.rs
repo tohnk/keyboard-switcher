@@ -156,6 +156,46 @@ fn populate_dell_inspiron_15_base(root: &Path) {
         },
     );
 
+    // Intel HID 5 button array (common on modern Intel Dell Inspiron 15 models).
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input2",
+            name: "Intel HID 5 button array",
+            phys: "",
+            bus_raw: bus::HOST,
+            vendor: 0x0000,
+            product: 0x0000,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &[codes::KEY_POWER, 114, 115],
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event2"),
+        },
+    );
+
+    // Lid Switch (EV_SW = 0x05 only, no KEY_POWER) must NEVER be disabled.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input4",
+            name: "Lid Switch",
+            phys: "PNP0C0D/button/input0",
+            bus_raw: bus::HOST,
+            vendor: 0x0000,
+            product: 0x0005,
+            ev_bits: &[0x05],
+            key_bits: &[],
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event4"),
+        },
+    );
+
     // Built-in PS/2 keyboard.
     create_fake_device(
         root,
@@ -320,16 +360,22 @@ fn dell_inspiron_15_four_state_policy_matrix_end_to_end() {
     let cfg = Config::default();
     let mut ctrl = SysfsInhibitedController::new(false);
 
-    // State 1: Laptop only -> internal keyboard ENABLED, internal trackpad ENABLED.
+    // State 1: Laptop only -> internal keyboard, power buttons, and trackpad ENABLED.
     let out1 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
     assert!(out1.errors.is_empty());
     assert!(!out1.evaluation.disable_internal_keyboard);
+    assert!(!out1.evaluation.disable_internal_power_button);
     assert!(!out1.evaluation.disable_internal_touchpad);
     assert_eq!(out1.evaluation.internal_keyboards.len(), 1);
     assert_eq!(out1.evaluation.internal_touchpads.len(), 2); // Both Touchpad and sibling I2C Mouse
+    assert_eq!(out1.evaluation.internal_power_buttons.len(), 3); // 2 ACPI Power Buttons + Intel HID 5 button array
     assert_eq!(out1.evaluation.external_keyboards.len(), 0);
     assert_eq!(out1.evaluation.external_mice.len(), 0);
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input1"));
+    assert!(!read_inhibited_flag(root, "input2"));
     assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input4"));
     assert!(!read_inhibited_flag(root, "input10"));
     assert!(!read_inhibited_flag(root, "input11"));
     assert!(!read_inhibited_flag(root, "input12"));
@@ -358,13 +404,18 @@ fn dell_inspiron_15_four_state_policy_matrix_end_to_end() {
     assert_eq!(out2.evaluation.external_keyboards.len(), 0);
     assert_eq!(out2.evaluation.external_mice.len(), 1);
     assert!(!out2.evaluation.disable_internal_keyboard);
+    assert!(!out2.evaluation.disable_internal_power_button);
     assert!(!out2.evaluation.disable_internal_touchpad);
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input1"));
+    assert!(!read_inhibited_flag(root, "input2"));
     assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input4"));
     assert!(!read_inhibited_flag(root, "input10"));
     assert!(!read_inhibited_flag(root, "input11"));
 
     // State 3: External keyboard ONLY (unplug mouse, plug in keyboard)
-    // -> internal keyboard DISABLED, internal trackpad ENABLED!
+    // -> internal keyboard & power buttons DISABLED, internal trackpad & lid switch ENABLED!
     fs::remove_dir_all(root.join("input20")).unwrap();
     let alpha = all_alpha_keys();
     create_fake_device(
@@ -388,14 +439,19 @@ fn dell_inspiron_15_four_state_policy_matrix_end_to_end() {
     let out3 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
     assert!(out3.errors.is_empty());
     assert!(out3.evaluation.disable_internal_keyboard);
+    assert!(out3.evaluation.disable_internal_power_button);
     assert!(!out3.evaluation.disable_internal_touchpad);
+    assert!(read_inhibited_flag(root, "input0"));
+    assert!(read_inhibited_flag(root, "input1"));
+    assert!(read_inhibited_flag(root, "input2"));
     assert!(read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input4")); // Lid Switch untouched
     assert!(!read_inhibited_flag(root, "input10"));
     assert!(!read_inhibited_flag(root, "input11"));
     assert!(!read_inhibited_flag(root, "input12"));
 
     // State 4: External keyboard + Bluetooth mouse
-    // -> internal keyboard DISABLED AND both I2C trackpad nodes DISABLED (touchscreen untouched)!
+    // -> internal keyboard, power buttons, and both I2C trackpad nodes DISABLED (touchscreen & lid untouched)!
     create_fake_device(
         root,
         &FakeInputDeviceSpec {
@@ -417,8 +473,13 @@ fn dell_inspiron_15_four_state_policy_matrix_end_to_end() {
     let out4 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
     assert!(out4.errors.is_empty());
     assert!(out4.evaluation.disable_internal_keyboard);
+    assert!(out4.evaluation.disable_internal_power_button);
     assert!(out4.evaluation.disable_internal_touchpad);
+    assert!(read_inhibited_flag(root, "input0"));
+    assert!(read_inhibited_flag(root, "input1"));
+    assert!(read_inhibited_flag(root, "input2"));
     assert!(read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input4"));
     assert!(read_inhibited_flag(root, "input10"));
     assert!(read_inhibited_flag(root, "input11"));
     assert!(!read_inhibited_flag(root, "input12"));
@@ -428,7 +489,11 @@ fn dell_inspiron_15_four_state_policy_matrix_end_to_end() {
     let out5 = reconcile_once(root, &cfg, &mut ctrl).unwrap();
     assert!(out5.errors.is_empty());
     assert!(!out5.evaluation.disable_internal_keyboard);
+    assert!(!out5.evaluation.disable_internal_power_button);
     assert!(!out5.evaluation.disable_internal_touchpad);
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input1"));
+    assert!(!read_inhibited_flag(root, "input2"));
     assert!(!read_inhibited_flag(root, "input3"));
     assert!(!read_inhibited_flag(root, "input10"));
     assert!(!read_inhibited_flag(root, "input11"));
@@ -621,9 +686,11 @@ fn init_generates_valid_roundtrip_toml_with_dell_notes() {
     let (cfg, notes) = build_initial_config(&devices, false);
     assert_eq!(cfg.internal.keyboards.len(), 1);
     assert_eq!(cfg.internal.touchpads.len(), 2);
+    assert_eq!(cfg.internal.power_buttons.len(), 3);
+    assert!(cfg.internal.disable_power_button);
 
-    // Power Button note should be deduplicated (only once despite two Power Button nodes).
-    let power_notes = notes.iter().filter(|n| n.contains("Power Button")).count();
+    // Power button note should be deduplicated (only once despite multiple KEY_POWER devices).
+    let power_notes = notes.iter().filter(|n| n.contains("power button")).count();
     assert_eq!(power_notes, 1);
     assert!(notes.iter().any(|n| n.contains("Dell WMI hotkeys")));
 
@@ -635,6 +702,7 @@ fn init_generates_valid_roundtrip_toml_with_dell_notes() {
     let eval = evaluate_policy(&devices, &reparsed);
     assert_eq!(eval.internal_keyboards.len(), 1);
     assert_eq!(eval.internal_touchpads.len(), 2);
+    assert_eq!(eval.internal_power_buttons.len(), 3);
     assert!(
         eval.classified
             .iter()
@@ -669,20 +737,27 @@ fn drop_guard_restores_inhibited_devices_and_dry_run_makes_no_writes() {
 
     let cfg = Config::default();
 
-    // Dry-run reports a change but leaves disk untouched.
+    // Dry-run reports changes (keyboard + 3 power buttons) but leaves disk untouched.
     let mut dry = DryRunController::default();
     let dry_out = reconcile_once(root, &cfg, &mut dry).unwrap();
-    assert_eq!(dry_out.changes.len(), 1);
-    assert!(dry_out.changes[0].disabled);
+    assert_eq!(dry_out.changes.len(), 4);
+    assert!(dry_out.changes.iter().all(|c| c.disabled));
+    assert!(!read_inhibited_flag(root, "input0"));
     assert!(!read_inhibited_flag(root, "input3"));
 
-    // Real controller with restore_on_drop = true inhibits while alive, restores on drop.
+    // Real controller with restore_on_drop = true inhibits keyboard + power buttons while alive, restores on drop.
     {
         let mut ctrl = SysfsInhibitedController::new(true);
         let out = reconcile_once(root, &cfg, &mut ctrl).unwrap();
-        assert_eq!(out.changes.len(), 1);
+        assert_eq!(out.changes.len(), 4);
+        assert!(read_inhibited_flag(root, "input0"));
+        assert!(read_inhibited_flag(root, "input1"));
+        assert!(read_inhibited_flag(root, "input2"));
         assert!(read_inhibited_flag(root, "input3"));
     }
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input1"));
+    assert!(!read_inhibited_flag(root, "input2"));
     assert!(!read_inhibited_flag(root, "input3"));
 
     // Emergency reset_inhibited_devices clears manually inhibited files.
@@ -811,11 +886,14 @@ fn cli_end_to_end_init_status_run_once_and_reset() {
         "run --once failed: {}",
         String::from_utf8_lossy(&run_out.stderr)
     );
+    assert!(read_inhibited_flag(&sysfs, "input0"));
+    assert!(read_inhibited_flag(&sysfs, "input1"));
+    assert!(read_inhibited_flag(&sysfs, "input2"));
     assert!(read_inhibited_flag(&sysfs, "input3"));
     assert!(!read_inhibited_flag(&sysfs, "input10"));
     assert!(!read_inhibited_flag(&sysfs, "input11"));
 
-    // 3. `reset` re-enables the inhibited internal keyboard.
+    // 3. `reset` re-enables the inhibited internal keyboard and power buttons.
     let reset_out = std::process::Command::new(bin)
         .args([
             "--config",
@@ -827,5 +905,60 @@ fn cli_end_to_end_init_status_run_once_and_reset() {
         .output()
         .unwrap();
     assert!(reset_out.status.success());
+    assert!(!read_inhibited_flag(&sysfs, "input0"));
+    assert!(!read_inhibited_flag(&sysfs, "input1"));
+    assert!(!read_inhibited_flag(&sysfs, "input2"));
     assert!(!read_inhibited_flag(&sysfs, "input3"));
+}
+
+#[test]
+fn power_button_opt_out_and_legacy_config_compatibility() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+    let alpha = all_alpha_keys();
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input50",
+            name: "External USB Keyboard",
+            phys: "usb-0000:00:14.0-1/input0",
+            bus_raw: bus::USB,
+            vendor: 0x3434,
+            product: 0x0101,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: None,
+        },
+    );
+
+    // v0.1.0 config with pinned keyboard and NO disable_power_button field still disables power buttons by default.
+    let legacy_toml = r#"
+[internal]
+[[internal.keyboards]]
+name = "AT Translated Set 2 keyboard"
+bus = "i8042"
+"#;
+    let legacy_cfg = Config::parse_toml(legacy_toml).unwrap();
+    assert!(legacy_cfg.internal.disable_power_button);
+
+    let mut ctrl = SysfsInhibitedController::new(false);
+    let out_legacy = reconcile_once(root, &legacy_cfg, &mut ctrl).unwrap();
+    assert!(out_legacy.evaluation.disable_internal_power_button);
+    assert!(read_inhibited_flag(root, "input0"));
+    assert!(read_inhibited_flag(root, "input3"));
+
+    // Opting out with disable_power_button = false re-enables power buttons while keeping keyboard disabled.
+    let mut opt_out_cfg = legacy_cfg;
+    opt_out_cfg.internal.disable_power_button = false;
+    let out_opt = reconcile_once(root, &opt_out_cfg, &mut ctrl).unwrap();
+    assert!(!out_opt.evaluation.disable_internal_power_button);
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input1"));
+    assert!(!read_inhibited_flag(root, "input2"));
+    assert!(read_inhibited_flag(root, "input3"));
 }

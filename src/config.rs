@@ -50,7 +50,11 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InternalConfig {
     /// Explicit matchers for built-in laptop keyboard(s).
@@ -59,9 +63,28 @@ pub struct InternalConfig {
     /// Explicit matchers for built-in laptop trackpad/touchpad(s).
     /// When empty, built-in touchpads (and sibling I2C/PS2 pointer nodes) are auto-detected.
     pub touchpads: Vec<DeviceMatcher>,
+    /// Disable internal power button device(s) (e.g. ACPI "Power Button",
+    /// "Intel HID 5 button array") whenever the internal keyboard is disabled.
+    #[serde(default = "default_true")]
+    pub disable_power_button: bool,
+    /// Explicit matchers for built-in power button device(s).
+    /// When empty and `disable_power_button = true`, internal `KEY_POWER` devices are auto-detected.
+    pub power_buttons: Vec<DeviceMatcher>,
     /// Optional extra internal devices disabled whenever the internal keyboard is disabled
     /// (for example `Dell WMI hotkeys`).
     pub extra_keyboard_devices: Vec<DeviceMatcher>,
+}
+
+impl Default for InternalConfig {
+    fn default() -> Self {
+        Self {
+            keyboards: Vec::new(),
+            touchpads: Vec::new(),
+            disable_power_button: true,
+            power_buttons: Vec::new(),
+            extra_keyboard_devices: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,9 +269,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let sections: [(&str, &[DeviceMatcher]); 8] = [
+        let sections: [(&str, &[DeviceMatcher]); 9] = [
             ("internal.keyboards", &self.internal.keyboards),
             ("internal.touchpads", &self.internal.touchpads),
+            ("internal.power_buttons", &self.internal.power_buttons),
             (
                 "internal.extra_keyboard_devices",
                 &self.internal.extra_keyboard_devices,

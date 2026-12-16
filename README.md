@@ -6,12 +6,12 @@ Works identically across **Wayland, X11, login screens, and TTYs** using the Lin
 
 ## Switching Policy
 
-| External Keyboard | External Mouse | Laptop Keyboard | Laptop Trackpad |
-| --- | --- | --- | --- |
-| No | No | **Enabled** | **Enabled** |
-| No | Yes | **Enabled** | **Enabled** |
-| Yes | No | **Disabled** | **Enabled** |
-| Yes | Yes | **Disabled** | **Disabled** |
+| External Keyboard | External Mouse | Laptop Keyboard | Laptop Power Button | Laptop Trackpad |
+| --- | --- | --- | --- | --- |
+| No | No | **Enabled** | **Enabled** | **Enabled** |
+| No | Yes | **Enabled** | **Enabled** | **Enabled** |
+| Yes | No | **Disabled** | **Disabled** | **Enabled** |
+| Yes | Yes | **Disabled** | **Disabled** | **Disabled** |
 
 ## Quick Start (on your Linux Dell Inspiron 15)
 
@@ -84,8 +84,8 @@ To run as a background service on boot, choose one of the two systemd setups bel
 - **Touchscreens:** On Inspiron 15 touch/2-in-1 models, devices with `INPUT_PROP_DIRECT` are classified as `touchscreen` and left untouched.
 - **Composite USB devices:** If your gaming mouse exposes a fake macro-keyboard interface (or a QMK/VIA keyboard exposes Mouse Keys), `keyboard-switcher devices` and `init` warn you explicitly so you can add a one-line rule under `external.ignore_as_keyboard` or `external.ignore_as_mouse`.
 - **Power button:** Many Inspiron 15 models place the power button directly on the top-right corner of the keyboard deck.
-  - Short presses can be ignored in software via `/etc/systemd/logind.conf` (`HandlePowerKey=ignore`).
-  - A sustained physical press (4–10 seconds) is handled directly by the laptop's Embedded Controller (EC) firmware and **cannot** be blocked in software—position your external keyboard's rubber feet so nothing rests on the power key.
+  - By default (`disable_power_button = true`), internal `KEY_POWER` devices (such as ACPI `Power Button` and `Intel HID 5 button array`) are inhibited whenever an external keyboard is connected, blocking accidental short presses (and immediately re-enabled when the external keyboard disconnects).
+  - A sustained physical press (4–10 seconds) is handled directly by the laptop's Embedded Controller (EC) firmware and **cannot** be blocked in software—still keep your external keyboard's rubber feet off the power key.
 - **Dell WMI hotkeys:** If resting your external keyboard triggers `Dell WMI hotkeys`, add it under `internal.extra_keyboard_devices` in `/etc/keyboard-switcher/config.toml`.
 
 ## Safety & Emergency Recovery

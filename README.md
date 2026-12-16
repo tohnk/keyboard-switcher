@@ -82,8 +82,10 @@ sudo keyboard-switcher uninstall
 
 ## Safety & Emergency Recovery
 
+- **Keypress failsafe (on by default):** With `require_activity_before_disable = true`, `keyboard-switcher` waits for **one real keypress** on a connected external keyboard before inhibiting your laptop's internal keyboard, power button, or trackpad. This prevents boot-time lockouts from false-positive devices and ignores idle 2.4GHz USB dongles while your wireless keyboard is powered off.
 - Stopping the daemon (`SIGINT`/`SIGTERM` or `systemctl stop keyboard-switcher`) automatically re-enables all managed internal devices, and the systemd unit also runs `keyboard-switcher reset` in `ExecStopPost`.
-- If you ever need to manually un-inhibit everything:
+- Kernel `inhibited=1` does not survive a reboot; for an offline last resort, hold the power button 4–10s to force power off, then append `systemd.mask=keyboard-switcher.service` to the Linux kernel line in GRUB.
+- If you ever need to manually un-inhibit everything (e.g. over SSH):
   ```bash
   sudo keyboard-switcher reset --all
   ```

@@ -15,6 +15,39 @@ Works identically across **Wayland, X11, login screens, and TTYs** using the Lin
 
 ## Quick Start (on your Linux Dell Inspiron 15)
 
+### Option A: Install via Homebrew (Linuxbrew)
+
+```bash
+brew install tohnk/tap/keyboard-switcher
+```
+
+Then inspect your devices and generate your config:
+
+```bash
+keyboard-switcher devices
+keyboard-switcher run --dry-run
+sudo "$(which keyboard-switcher)" init --output /etc/keyboard-switcher/config.toml
+```
+
+To run as a background service on boot, choose one of the two systemd setups below:
+
+- **Conventional `sudo systemd` (recommended on Fedora Kinoite / SELinux-enforcing distros):**
+  Copy the binary to `/usr/local/bin` (writable via `/var/usrlocal/bin` on Kinoite) so SELinux assigns it the proper `bin_t` label instead of `user_home_t`:
+  ```bash
+  sudo install -Dm755 "$(brew --prefix keyboard-switcher)/bin/keyboard-switcher" /usr/local/bin/keyboard-switcher
+  sudo restorecon -v /usr/local/bin/keyboard-switcher
+  sudo install -Dm644 "$(brew --prefix keyboard-switcher)/share/keyboard-switcher/keyboard-switcher.service" /etc/systemd/system/keyboard-switcher.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now keyboard-switcher.service
+  ```
+- **Homebrew `brew services` (generates a systemd system unit directly):**
+  ```bash
+  sudo "$(which brew)" services start keyboard-switcher
+  ```
+  *(Note: on stock Fedora Kinoite, SELinux may block systemd from executing a binary inside `/home/linuxbrew` unless its path is labeled `bin_t`. If `systemctl status homebrew.keyboard-switcher` fails with `203/EXEC`, use the `/usr/local/bin` setup above.)*
+
+### Option B: Build from Source
+
 1. **Build:**
    ```bash
    cargo build --release

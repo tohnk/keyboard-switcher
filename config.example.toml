@@ -22,6 +22,11 @@ rescan_interval_secs = 5
 # Re-enable all inhibited internal devices on clean daemon exit (SIGTERM/SIGINT)
 restore_on_exit = true
 
+# Failsafe: wait for at least one real keypress on an external keyboard before
+# disabling internal devices. Prevents lockouts on boot and ignores idle 2.4GHz
+# USB dongles whose keyboard is powered off.
+require_activity_before_disable = true
+
 [internal]
 # Leave empty to auto-detect internal devices, OR pin your exact Dell Inspiron 15
 # devices via `keyboard-switcher init` (recommended).

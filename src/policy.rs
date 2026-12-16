@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::config::{Config, DeviceMatcher, matches_any};
 use crate::input::{BusType, CompositeUsbWarning, InputDevice, find_composite_usb_devices};
@@ -49,13 +51,19 @@ pub struct PolicyEvaluation {
     pub disable_internal_keyboard: bool,
     pub disable_internal_touchpad: bool,
     pub disable_internal_power_button: bool,
+    /// True when an external keyboard is connected, `require_activity_before_disable` is
+    /// enabled, and no keypress has been observed on it yet.
+    pub awaiting_external_keyboard_activity: bool,
     pub composite_warnings: Vec<CompositeUsbWarning>,
 }
 
 impl PolicyEvaluation {
     pub fn mode_summary(&self) -> &'static str {
+        if self.awaiting_external_keyboard_activity {
+            return "external keyboard connected (waiting for keypress) -> internal devices ENABLED";
+        }
         match (
-            !self.external_keyboards.is_empty(),
+            self.disable_internal_keyboard,
             !self.external_mice.is_empty(),
             self.disable_internal_power_button,
         ) {
@@ -279,14 +287,26 @@ pub fn classify_device(dev: &InputDevice, config: &Config) -> ClassifiedDevice {
     }
 }
 
-/// Evaluate switching policy over a snapshot of input devices.
+/// Evaluate switching policy over a snapshot of input devices without activity gating
+/// (used by one-shot commands such as `status`, `devices`, and `run --once`).
+pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvaluation {
+    evaluate_policy_with_activity(devices, config, None)
+}
+
+/// Evaluate switching policy over a snapshot of input devices, optionally gating external
+/// keyboard activation on observed keypresses in `active_external_keyboards`.
 ///
 /// Rules:
-/// - External keyboard connected -> disable internal keyboard.
-/// - External keyboard AND external mouse connected -> disable internal keyboard AND internal trackpad.
-/// - External mouse ONLY (no external keyboard) -> leave both internal keyboard AND trackpad enabled.
-/// - Neither connected -> leave both enabled.
-pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvaluation {
+/// - External keyboard connected (and activated if `require_activity_before_disable` is enabled)
+///   -> disable internal keyboard (and internal power button if `disable_power_button = true`).
+/// - Active external keyboard AND external mouse connected -> also disable internal trackpad.
+/// - External mouse ONLY (no active external keyboard) -> leave all internal devices enabled.
+/// - Neither connected -> leave all internal devices enabled.
+pub fn evaluate_policy_with_activity(
+    devices: &[InputDevice],
+    config: &Config,
+    active_external_keyboards: Option<&BTreeSet<PathBuf>>,
+) -> PolicyEvaluation {
     let mut classified = Vec::with_capacity(devices.len());
     let mut internal_keyboards = Vec::new();
     let mut internal_touchpads = Vec::new();
@@ -311,7 +331,21 @@ pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvalua
         classified.push(item);
     }
 
-    let has_ext_kb = !external_keyboards.is_empty();
+    let has_connected_ext_kb = !external_keyboards.is_empty();
+    let (has_active_ext_kb, awaiting_external_keyboard_activity) =
+        if config.general.require_activity_before_disable {
+            match active_external_keyboards {
+                Some(active) => {
+                    let any_active = external_keyboards
+                        .iter()
+                        .any(|d| active.contains(&d.sysfs_path));
+                    (any_active, has_connected_ext_kb && !any_active)
+                }
+                None => (has_connected_ext_kb, false),
+            }
+        } else {
+            (has_connected_ext_kb, false)
+        };
     let has_ext_mouse = !external_mice.is_empty();
 
     PolicyEvaluation {
@@ -321,9 +355,10 @@ pub fn evaluate_policy(devices: &[InputDevice], config: &Config) -> PolicyEvalua
         internal_power_buttons,
         external_keyboards,
         external_mice,
-        disable_internal_keyboard: has_ext_kb,
-        disable_internal_touchpad: has_ext_kb && has_ext_mouse,
-        disable_internal_power_button: config.internal.disable_power_button && has_ext_kb,
+        disable_internal_keyboard: has_active_ext_kb,
+        disable_internal_touchpad: has_active_ext_kb && has_ext_mouse,
+        disable_internal_power_button: config.internal.disable_power_button && has_active_ext_kb,
+        awaiting_external_keyboard_activity,
         composite_warnings: find_composite_usb_devices(devices),
     }
 }

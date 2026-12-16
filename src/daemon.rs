@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backend::{DeviceController, create_controller};
 use crate::config::Config;
 use crate::input::scan_sysfs_input;
-use crate::policy::{PolicyEvaluation, evaluate_policy};
+use crate::policy::{PolicyEvaluation, evaluate_policy_with_activity};
 
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -34,17 +35,35 @@ pub fn parse_uevent_is_input(payload: &[u8]) -> bool {
         .any(|field| field == b"SUBSYSTEM=input")
 }
 
-/// Perform a single sysfs scan, policy evaluation, and backend reconciliation pass.
+/// Perform a single sysfs scan, policy evaluation, and backend reconciliation pass without
+/// activity gating (used by `--once` and tests).
 pub fn reconcile_once(
     sysfs_input_root: &Path,
     config: &Config,
     controller: &mut dyn DeviceController,
 ) -> io::Result<ReconcileOutcome> {
+    reconcile_once_with_activity(sysfs_input_root, config, controller, None)
+}
+
+/// Perform a single sysfs scan, policy evaluation, and backend reconciliation pass,
+/// pruning `active_external_keyboards` to currently present devices before evaluating.
+pub fn reconcile_once_with_activity(
+    sysfs_input_root: &Path,
+    config: &Config,
+    controller: &mut dyn DeviceController,
+    mut active_external_keyboards: Option<&mut BTreeSet<PathBuf>>,
+) -> io::Result<ReconcileOutcome> {
     let devices = scan_sysfs_input(sysfs_input_root)?;
     let present_paths: Vec<_> = devices.iter().map(|d| d.sysfs_path.clone()).collect();
     controller.retain_present(&present_paths);
 
-    let evaluation = evaluate_policy(&devices, config);
+    if let Some(active) = active_external_keyboards.as_deref_mut() {
+        let present_set: BTreeSet<&Path> = present_paths.iter().map(PathBuf::as_path).collect();
+        active.retain(|p| present_set.contains(p.as_path()));
+    }
+
+    let evaluation =
+        evaluate_policy_with_activity(&devices, config, active_external_keyboards.as_deref());
     let mut changes = Vec::new();
     let mut errors = Vec::new();
 
@@ -182,16 +201,30 @@ pub fn run_daemon(
 
 #[cfg(target_os = "linux")]
 mod linux_daemon {
+    use std::collections::BTreeSet;
+    use std::fs::{File, OpenOptions};
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::path::Path;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use crate::backend::create_controller;
     use crate::config::Config;
+    use crate::input::is_keyboard_press_event;
+    use crate::policy::PolicyEvaluation;
 
-    use super::{DaemonOptions, log_reconcile, parse_uevent_is_input, reconcile_once};
+    use super::{
+        DaemonOptions, log_reconcile, parse_uevent_is_input, reconcile_once_with_activity,
+    };
+
+    struct WatchedKeyboardFd {
+        sysfs_path: PathBuf,
+        device_name: String,
+        event_path: PathBuf,
+        file: File,
+    }
 
     pub fn run(sysfs_input_root: &Path, config: &Config, opts: &DaemonOptions) -> Result<(), String> {
         let netlink_fd = open_uevent_socket()
@@ -214,17 +247,26 @@ mod linux_daemon {
         };
 
         let mut last_mode: Option<&'static str> = None;
+        let mut activated_keyboards: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut watched_fds: Vec<WatchedKeyboardFd> = Vec::new();
+        let mut logged_open_errors: BTreeSet<PathBuf> = BTreeSet::new();
 
         println!(
-            "keyboard-switcher daemon started (backend={}, debounce={}ms, rescan={}s, dry_run={})",
+            "keyboard-switcher daemon started (backend={}, debounce={}ms, rescan={}s, require_activity={}, dry_run={})",
             config.general.backend,
             config.general.debounce_ms,
             config.general.rescan_interval_secs,
+            config.general.require_activity_before_disable,
             opts.dry_run
         );
 
         // Reconcile immediately on startup so current hardware state is enforced.
-        match reconcile_once(sysfs_input_root, config, controller.as_mut()) {
+        match reconcile_once_with_activity(
+            sysfs_input_root,
+            config,
+            controller.as_mut(),
+            Some(&mut activated_keyboards),
+        ) {
             Ok(outcome) => {
                 for comp in &outcome.evaluation.composite_warnings {
                     eprintln!(
@@ -233,6 +275,12 @@ mod linux_daemon {
                     );
                 }
                 log_reconcile(&outcome, &mut last_mode, opts);
+                sync_activity_watchers(
+                    &mut watched_fds,
+                    &outcome.evaluation,
+                    config.general.require_activity_before_disable,
+                    &mut logged_open_errors,
+                );
             }
             Err(err) => {
                 eprintln!(
@@ -252,20 +300,26 @@ mod linux_daemon {
             let now = Instant::now();
             let timeout_ms = compute_poll_timeout_ms(now, pending_rescan_at, next_periodic);
 
-            let mut fds = [
-                libc::pollfd {
-                    fd: netlink_fd.as_raw_fd(),
+            let mut fds = Vec::with_capacity(2 + watched_fds.len());
+            fds.push(libc::pollfd {
+                fd: netlink_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.push(libc::pollfd {
+                fd: signal_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for w in &watched_fds {
+                fds.push(libc::pollfd {
+                    fd: w.file.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                },
-                libc::pollfd {
-                    fd: signal_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
+                });
+            }
 
-            // SAFETY: `fds` is a valid 2-element `pollfd` array for the duration of the syscall.
+            // SAFETY: `fds` is a valid contiguous `pollfd` buffer for the duration of the syscall.
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
@@ -281,8 +335,9 @@ mod linux_daemon {
                 break;
             }
 
+            let mut schedule_rescan = false;
+
             if (fds[0].revents & (libc::POLLIN | libc::POLLERR)) != 0 {
-                let mut saw_input_event = false;
                 loop {
                     // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
                     let n = unsafe {
@@ -299,13 +354,17 @@ mod linux_daemon {
                             Some(libc::EAGAIN) => break,
                             Some(libc::EINTR) => continue,
                             Some(libc::ENOBUFS) => {
-                                eprintln!("warning: netlink uevent buffer overflow; scheduling rescan");
-                                saw_input_event = true;
+                                eprintln!(
+                                    "warning: netlink uevent buffer overflow; scheduling rescan"
+                                );
+                                schedule_rescan = true;
                                 break;
                             }
                             _ => {
-                                eprintln!("warning: netlink recv error: {err}; scheduling rescan");
-                                saw_input_event = true;
+                                eprintln!(
+                                    "warning: netlink recv error: {err}; scheduling rescan"
+                                );
+                                schedule_rescan = true;
                                 break;
                             }
                         }
@@ -315,35 +374,94 @@ mod linux_daemon {
                         break;
                     }
                     if parse_uevent_is_input(&buf[..len]) {
-                        saw_input_event = true;
+                        schedule_rescan = true;
                     }
                 }
+            }
 
-                if saw_input_event {
-                    let event_time = Instant::now();
-                    let first = *first_pending_event_at.get_or_insert(event_time);
-                    let max_deadline = first + max_debounce_window;
-                    let target = (event_time + debounce).min(max_deadline);
-                    pending_rescan_at = Some(target);
+            // Check passive evdev watchers for a real keypress on any external keyboard.
+            let mut activated_device: Option<(PathBuf, String)> = None;
+            let mut stale_indices: Vec<usize> = Vec::new();
+            for (idx, pfd) in fds[2..].iter().enumerate() {
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    stale_indices.push(idx);
+                    schedule_rescan = true;
+                    continue;
                 }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    match read_evdev_for_keypress(&watched_fds[idx].file) {
+                        EvdevReadResult::KeyPressed => {
+                            if activated_device.is_none() {
+                                activated_device = Some((
+                                    watched_fds[idx].sysfs_path.clone(),
+                                    watched_fds[idx].device_name.clone(),
+                                ));
+                            }
+                        }
+                        EvdevReadResult::NoKeyPress => {}
+                        EvdevReadResult::DeviceGone => {
+                            stale_indices.push(idx);
+                            schedule_rescan = true;
+                        }
+                    }
+                }
+            }
+
+            for idx in stale_indices.into_iter().rev() {
+                watched_fds.swap_remove(idx);
+            }
+
+            let mut immediate_reconcile = false;
+            if let Some((sysfs_path, device_name)) = activated_device {
+                println!(
+                    "detected keypress on '{}'; activating external keyboard mode",
+                    device_name
+                );
+                activated_keyboards.insert(sysfs_path);
+                // Close all passive watchers immediately so normal typing incurs zero wakeups.
+                watched_fds.clear();
+                immediate_reconcile = true;
+            }
+
+            if schedule_rescan && !immediate_reconcile {
+                let event_time = Instant::now();
+                let first = *first_pending_event_at.get_or_insert(event_time);
+                let max_deadline = first + max_debounce_window;
+                let target = (event_time + debounce).min(max_deadline);
+                pending_rescan_at = Some(target);
             }
 
             let now = Instant::now();
             let debounce_due = pending_rescan_at.is_some_and(|t| now >= t);
             let periodic_due = next_periodic.is_some_and(|t| now >= t);
 
-            if debounce_due || periodic_due {
+            if immediate_reconcile || debounce_due || periodic_due {
                 pending_rescan_at = None;
                 first_pending_event_at = None;
                 if let Some(interval) = rescan_interval {
                     next_periodic = Some(now + interval);
                 }
-                match reconcile_once(sysfs_input_root, config, controller.as_mut()) {
-                    Ok(outcome) => log_reconcile(&outcome, &mut last_mode, opts),
+                match reconcile_once_with_activity(
+                    sysfs_input_root,
+                    config,
+                    controller.as_mut(),
+                    Some(&mut activated_keyboards),
+                ) {
+                    Ok(outcome) => {
+                        log_reconcile(&outcome, &mut last_mode, opts);
+                        sync_activity_watchers(
+                            &mut watched_fds,
+                            &outcome.evaluation,
+                            config.general.require_activity_before_disable,
+                            &mut logged_open_errors,
+                        );
+                    }
                     Err(err) => eprintln!("error during rescan: {err}"),
                 }
             }
         }
+
+        watched_fds.clear();
 
         if config.general.restore_on_exit && !opts.dry_run {
             let errs = controller.restore_all();
@@ -357,6 +475,118 @@ mod linux_daemon {
         }
 
         Ok(())
+    }
+
+    enum EvdevReadResult {
+        KeyPressed,
+        NoKeyPress,
+        DeviceGone,
+    }
+
+    fn read_evdev_for_keypress(file: &File) -> EvdevReadResult {
+        // SAFETY: `libc::input_event` is a C POD struct safe to zero-initialize.
+        let mut events: [libc::input_event; 16] = unsafe { zeroed() };
+        let event_size = size_of::<libc::input_event>();
+        let mut saw_keypress = false;
+
+        loop {
+            // SAFETY: `events` is a valid, properly aligned writable buffer.
+            let n = unsafe {
+                libc::read(
+                    file.as_raw_fd(),
+                    events.as_mut_ptr().cast::<libc::c_void>(),
+                    events.len() * event_size,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EAGAIN) => break,
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ENODEV) => return EvdevReadResult::DeviceGone,
+                    _ => return EvdevReadResult::DeviceGone,
+                }
+            }
+            if n == 0 {
+                return EvdevReadResult::DeviceGone;
+            }
+            let count = (n as usize) / event_size;
+            for ev in &events[..count] {
+                if is_keyboard_press_event(ev.type_, ev.code, ev.value) {
+                    saw_keypress = true;
+                }
+            }
+        }
+
+        if saw_keypress {
+            EvdevReadResult::KeyPressed
+        } else {
+            EvdevReadResult::NoKeyPress
+        }
+    }
+
+    fn sync_activity_watchers(
+        watched: &mut Vec<WatchedKeyboardFd>,
+        eval: &PolicyEvaluation,
+        require_activity: bool,
+        logged_open_errors: &mut BTreeSet<PathBuf>,
+    ) {
+        if !require_activity || !eval.awaiting_external_keyboard_activity {
+            watched.clear();
+            return;
+        }
+
+        let mut desired: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+        for dev in &eval.external_keyboards {
+            for event_path in &dev.event_nodes {
+                desired.push((dev.sysfs_path.clone(), dev.name.clone(), event_path.clone()));
+            }
+        }
+
+        watched.retain(|w| {
+            desired
+                .iter()
+                .any(|(sp, _, ep)| *sp == w.sysfs_path && *ep == w.event_path)
+        });
+
+        let desired_event_paths: BTreeSet<&Path> =
+            desired.iter().map(|(_, _, ep)| ep.as_path()).collect();
+        logged_open_errors.retain(|p| desired_event_paths.contains(p.as_path()));
+
+        for (sysfs_path, device_name, event_path) in desired {
+            let already_open = watched
+                .iter()
+                .any(|w| w.sysfs_path == sysfs_path && w.event_path == event_path);
+            if already_open {
+                continue;
+            }
+
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&event_path)
+            {
+                Ok(file) => {
+                    logged_open_errors.remove(&event_path);
+                    watched.push(WatchedKeyboardFd {
+                        sysfs_path,
+                        device_name,
+                        event_path,
+                        file,
+                    });
+                }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::NotFound
+                        && logged_open_errors.insert(event_path.clone())
+                    {
+                        eprintln!(
+                            "warning: unable to watch '{}' for keypresses: {err}",
+                            event_path.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn compute_poll_timeout_ms(
@@ -450,9 +680,7 @@ mod linux_daemon {
         }
 
         // SAFETY: `mask` is a valid initialized signal set.
-        let raw_fd = unsafe {
-            libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC)
-        };
+        let raw_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,9 +8,12 @@ use keyboard_switcher::backend::{
     DryRunController, SysfsInhibitedController, reset_inhibited_devices,
 };
 use keyboard_switcher::config::{Config, DeviceMatcher};
-use keyboard_switcher::daemon::{parse_uevent_is_input, reconcile_once};
+use keyboard_switcher::daemon::{
+    parse_uevent_is_input, reconcile_once, reconcile_once_with_activity,
+};
 use keyboard_switcher::input::{
-    BusType, CapabilityMask, bus, codes, find_composite_usb_devices, scan_sysfs_input,
+    BusType, CapabilityMask, bus, codes, find_composite_usb_devices, is_keyboard_press_event,
+    scan_sysfs_input,
 };
 use keyboard_switcher::policy::{
     DeviceRole, build_initial_config, evaluate_policy, render_config_toml,
@@ -1211,4 +1215,149 @@ fn lofree_flow84_quirk_auto_applied_and_appending_toml_tables_has_no_duplicate_k
     let reparsed = Config::parse_toml(&with_appended_bolt).unwrap();
     assert_eq!(reparsed.external.ignore_as_keyboard.len(), 1);
     assert_eq!(reparsed.external.ignore_as_mouse.len(), 1);
+}
+
+#[test]
+fn keyboard_press_event_filter_accepts_keys_and_rejects_mouse_buttons_and_releases() {
+    // Real keyboard key-down events (letters, Space, Shift, Esc, extended key).
+    assert!(is_keyboard_press_event(codes::EV_KEY, 1, 1)); // KEY_ESC
+    assert!(is_keyboard_press_event(codes::EV_KEY, codes::KEY_A, 1));
+    assert!(is_keyboard_press_event(codes::EV_KEY, 57, 1)); // KEY_SPACE
+    assert!(is_keyboard_press_event(codes::EV_KEY, 42, 1)); // KEY_LEFTSHIFT
+    assert!(is_keyboard_press_event(codes::EV_KEY, 0x1d0, 1)); // KEY_FN (extended)
+
+    // Key release (0), key repeat (2), KEY_RESERVED (0), non-EV_KEY events.
+    assert!(!is_keyboard_press_event(codes::EV_KEY, codes::KEY_A, 0));
+    assert!(!is_keyboard_press_event(codes::EV_KEY, codes::KEY_A, 2));
+    assert!(!is_keyboard_press_event(codes::EV_KEY, 0, 1));
+    assert!(!is_keyboard_press_event(codes::EV_REL, codes::REL_X, 1));
+
+    // Mouse / touch / gamepad button range 0x100..0x160 must NOT activate keyboard mode.
+    assert!(!is_keyboard_press_event(codes::EV_KEY, codes::BTN_MISC, 1));
+    assert!(!is_keyboard_press_event(codes::EV_KEY, codes::BTN_LEFT, 1));
+    assert!(!is_keyboard_press_event(codes::EV_KEY, codes::BTN_TOUCH, 1));
+}
+
+#[test]
+fn activity_failsafe_waits_for_keypress_before_disabling_and_resets_on_disconnect() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    populate_dell_inspiron_15_base(root);
+    let alpha = all_alpha_keys();
+
+    // Idle 2.4GHz USB dongle + external mouse plugged in at startup (no keypress yet).
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input23",
+            name: "CX 2.4G Wireless Receiver",
+            phys: "usb-0000:03:00.3-1/input0",
+            bus_raw: bus::USB,
+            vendor: 0x05ac,
+            product: 0x024f,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event23"),
+        },
+    );
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input26",
+            name: "Logitech USB Receiver Mouse",
+            phys: "usb-0000:03:00.3-2/input1",
+            bus_raw: bus::USB,
+            vendor: 0x046d,
+            product: 0xc548,
+            ev_bits: &[codes::EV_KEY, codes::EV_REL],
+            key_bits: &[codes::BTN_LEFT],
+            rel_bits: &[codes::REL_X, codes::REL_Y],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event26"),
+        },
+    );
+
+    // Legacy config without `require_activity_before_disable` defaults to true.
+    let cfg = Config::parse_toml("[general]\nbackend = \"inhibited\"\n").unwrap();
+    assert!(cfg.general.require_activity_before_disable);
+
+    let mut ctrl = SysfsInhibitedController::new(false);
+    let mut active_kbs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    // 1. Before any keypress on the external keyboard: ALL internal devices stay ENABLED!
+    let out_wait =
+        reconcile_once_with_activity(root, &cfg, &mut ctrl, Some(&mut active_kbs)).unwrap();
+    assert!(out_wait.evaluation.awaiting_external_keyboard_activity);
+    assert!(!out_wait.evaluation.disable_internal_keyboard);
+    assert!(!out_wait.evaluation.disable_internal_power_button);
+    assert!(!out_wait.evaluation.disable_internal_touchpad);
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input10"));
+    assert!(!read_inhibited_flag(root, "input11"));
+
+    // 2. Keypress arrives on input23 -> internal keyboard, power buttons, and trackpad DISABLE!
+    active_kbs.insert(root.join("input23"));
+    let out_active =
+        reconcile_once_with_activity(root, &cfg, &mut ctrl, Some(&mut active_kbs)).unwrap();
+    assert!(!out_active.evaluation.awaiting_external_keyboard_activity);
+    assert!(out_active.evaluation.disable_internal_keyboard);
+    assert!(out_active.evaluation.disable_internal_power_button);
+    assert!(out_active.evaluation.disable_internal_touchpad);
+    assert!(read_inhibited_flag(root, "input0"));
+    assert!(read_inhibited_flag(root, "input3"));
+    assert!(read_inhibited_flag(root, "input10"));
+    assert!(read_inhibited_flag(root, "input11"));
+
+    // 3. Unplug external keyboard dongle (mouse remains) -> active set pruned, everything RE-ENABLES!
+    fs::remove_dir_all(root.join("input23")).unwrap();
+    let out_unplug =
+        reconcile_once_with_activity(root, &cfg, &mut ctrl, Some(&mut active_kbs)).unwrap();
+    assert!(active_kbs.is_empty());
+    assert!(!out_unplug.evaluation.awaiting_external_keyboard_activity);
+    assert!(!out_unplug.evaluation.disable_internal_keyboard);
+    assert!(!out_unplug.evaluation.disable_internal_power_button);
+    assert!(!out_unplug.evaluation.disable_internal_touchpad);
+    assert!(!read_inhibited_flag(root, "input0"));
+    assert!(!read_inhibited_flag(root, "input3"));
+    assert!(!read_inhibited_flag(root, "input10"));
+    assert!(!read_inhibited_flag(root, "input11"));
+
+    // 4. Opting out (require_activity_before_disable = false) disables immediately on connect.
+    create_fake_device(
+        root,
+        &FakeInputDeviceSpec {
+            sysfs_name: "input24",
+            name: "CX 2.4G Wireless Receiver",
+            phys: "usb-0000:03:00.3-1/input0",
+            bus_raw: bus::USB,
+            vendor: 0x05ac,
+            product: 0x024f,
+            ev_bits: &[codes::EV_KEY],
+            key_bits: &alpha,
+            rel_bits: &[],
+            abs_bits: &[],
+            prop_bits: &[],
+            inhibited: false,
+            event_node: Some("event24"),
+        },
+    );
+    let mut immediate_cfg = cfg;
+    immediate_cfg.general.require_activity_before_disable = false;
+    let out_imm = reconcile_once_with_activity(
+        root,
+        &immediate_cfg,
+        &mut ctrl,
+        Some(&mut active_kbs),
+    )
+    .unwrap();
+    assert!(!out_imm.evaluation.awaiting_external_keyboard_activity);
+    assert!(out_imm.evaluation.disable_internal_keyboard);
+    assert!(read_inhibited_flag(root, "input3"));
 }

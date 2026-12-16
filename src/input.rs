@@ -31,9 +31,12 @@ pub mod codes {
     pub const KEY_M: u16 = 50;
     pub const KEY_POWER: u16 = 116;
 
+    // Linux button code block (mouse, gamepad, touch buttons) sits at 0x100..0x160.
+    pub const BTN_MISC: u16 = 0x100;
     pub const BTN_LEFT: u16 = 0x110;
     pub const BTN_TOOL_FINGER: u16 = 0x145;
     pub const BTN_TOUCH: u16 = 0x14a;
+    pub const KEY_OK: u16 = 0x160;
 
     pub const REL_X: u16 = 0x00;
     pub const REL_Y: u16 = 0x01;
@@ -48,6 +51,15 @@ pub mod codes {
     pub const INPUT_PROP_BUTTONPAD: u16 = 0x02;
     pub const INPUT_PROP_SEMI_MT: u16 = 0x03;
     pub const INPUT_PROP_TOPBUTTONPAD: u16 = 0x04;
+}
+
+/// Returns `true` if a raw Linux `evdev` event is a real keyboard key-press (`EV_KEY`,
+/// value `1`, excluding `KEY_RESERVED` and the `BTN_MISC..KEY_OK` mouse/touch button range).
+pub fn is_keyboard_press_event(ev_type: u16, ev_code: u16, ev_value: i32) -> bool {
+    ev_type == codes::EV_KEY
+        && ev_value == 1
+        && ev_code != 0
+        && !(codes::BTN_MISC..codes::KEY_OK).contains(&ev_code)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

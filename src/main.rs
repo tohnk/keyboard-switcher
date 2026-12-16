@@ -277,6 +277,10 @@ fn cmd_status(config_path: Option<&Path>, sysfs_root: &Path) -> Result<(), Strin
 
     println!("Config:   {source}");
     println!("Backend:  {}", cfg.general.backend);
+    println!(
+        "Failsafe: require keypress on external keyboard = {}",
+        cfg.general.require_activity_before_disable
+    );
     println!("Decision: {}", eval.mode_summary());
 
     println!("\nExternal keyboards ({}):", eval.external_keyboards.len());

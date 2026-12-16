@@ -37,6 +37,10 @@ pub struct GeneralConfig {
     pub rescan_interval_secs: u64,
     /// Re-enable all inhibited internal devices when the daemon exits cleanly.
     pub restore_on_exit: bool,
+    /// Require at least one real keypress on an external keyboard before disabling
+    /// internal devices (prevents boot lockouts and ignores idle 2.4GHz USB dongles).
+    #[serde(default = "default_true")]
+    pub require_activity_before_disable: bool,
 }
 
 impl Default for GeneralConfig {
@@ -46,6 +50,7 @@ impl Default for GeneralConfig {
             debounce_ms: 150,
             rescan_interval_secs: 5,
             restore_on_exit: true,
+            require_activity_before_disable: true,
         }
     }
 }

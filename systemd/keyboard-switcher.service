@@ -11,10 +11,11 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5
 
-# Hardening (note: ProtectKernelTunables must stay off because /sys/class/input/*/inhibited is under /sys)
+# Hardening (note: ProtectKernelTunables must stay off because /sys/class/input/*/inhibited is under /sys,
+# and ProtectHome=read-only is used instead of yes so Linuxbrew binaries with PT_INTERP under /home/linuxbrew can exec)
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectHome=yes
+ProtectHome=read-only
 RestrictAddressFamilies=AF_NETLINK
 SystemCallArchitectures=native
 

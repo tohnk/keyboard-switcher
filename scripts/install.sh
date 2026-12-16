@@ -14,6 +14,9 @@ cargo build --release
 
 echo "Installing binary to /usr/local/bin/keyboard-switcher..."
 sudo install -Dm755 target/release/keyboard-switcher /usr/local/bin/keyboard-switcher
+if command -v restorecon >/dev/null 2>&1; then
+    sudo restorecon -v /usr/local/bin/keyboard-switcher
+fi
 
 if [[ ! -f /etc/keyboard-switcher/config.toml ]]; then
     echo "Generating initial hardware config at /etc/keyboard-switcher/config.toml..."

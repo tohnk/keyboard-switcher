@@ -2,6 +2,7 @@
 name = "keyboard-switcher"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Linux daemon that disables internal laptop keyboard and trackpad based on connected external keyboards and mice"
 
 [dependencies]
